@@ -16,7 +16,7 @@ from rest_framework.test import APIClient
 
 from encounters.models import OcularDiagnosticAssessment, OcularInvestigation, ScreeningEncounter
 from organizations.models import Organization, OrganizationBranch
-from patients.models import Patient
+from patients.models import MasterPatient, Patient
 from reports.eye_health import LIMITATION, generate_suggested_wording
 from reports.models import EyeHealthScreeningReport, StructuredReport, StructuredReportVersion
 from finance.models import EncounterFinancialRecord
@@ -164,8 +164,29 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         self.assertFalse(report.versions.exists())
 
     def test_draft_preview_finalization_freezes_outcome_advice_location_and_identity(self):
+        birth_date = self.encounter.encounter_date.replace(year=self.encounter.encounter_date.year - 40, day=1)
+        self.patient.date_of_birth = birth_date
+        self.patient.master_patient = MasterPatient.objects.create(
+            sentinel_patient_id="SENTINEL-SYNTHETIC-TARGETED",
+            first_name=self.patient.first_name,
+            last_name=self.patient.last_name,
+            date_of_birth=birth_date,
+        )
+        self.patient.save(update_fields=["date_of_birth", "master_patient"])
+        self.encounter.right_corrected_pinhole_va = "6/9"
+        self.encounter.right_va_method = "pinhole"
+        self.encounter.left_corrected_pinhole_va = ""
+        self.encounter.left_unaided_va = "6/24"
+        self.encounter.save(update_fields=[
+            "right_corrected_pinhole_va", "right_va_method", "left_corrected_pinhole_va", "left_unaided_va",
+        ])
         report = self.preview_and_finalize(self.save_draft())
         version = report.finalized_version
+        self.assertEqual(version.clinical_snapshot["findings_library_version"], "targeted-findings-v1")
+        self.assertEqual(version.clinical_snapshot["patient_identity"]["reference"], "SENTINEL-SYNTHETIC-TARGETED")
+        self.assertEqual(version.clinical_snapshot["patient_identity"]["age_at_assessment"], 40)
+        self.assertEqual(version.clinical_snapshot["right"]["visual_acuity_method"], "pinhole")
+        self.assertEqual(version.clinical_snapshot["left"]["visual_acuity_method"], "unaided")
         self.assertEqual(version.clinical_snapshot["outcome"], "routine_eye_examination")
         self.assertEqual(version.clinical_snapshot["advice"], "Arrange a synthetic routine examination.")
         self.assertEqual(version.clinical_snapshot["assessment_location"]["site_name"], "Synthetic client site")
@@ -177,7 +198,9 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         with get_private_clinical_storage().open(version.pdf_object_key, "rb") as source:
             # The assessment report is intentionally sectioned and may span more
             # than one page; this test is about immutable finalisation, not layout.
-            self.assertGreaterEqual(len(PdfReader(BytesIO(source.read())).pages), 1)
+            pages = PdfReader(BytesIO(source.read())).pages
+            document = "\n".join(page.extract_text() for page in pages)
+            self.assertLess(document.index("6/9 (pinhole)"), document.index("6/24 (unaided)"))
         denied = self.client.post(
             f"/api/reports/eye-health/encounter/{self.encounter.pk}/",
             {"advice": "Silent overwrite"}, format="json",

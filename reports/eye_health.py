@@ -19,12 +19,14 @@ from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Tabl
 
 from encounters.clinical_assets import open_ocular_investigation
 from encounters.laterality import eye_display_order
+from encounters.measurements import age_at_assessment, primary_visual_acuity
 from organizations.report_branding import resolve_report_branding
 from uploads.clinical_assets import open_image_upload
 from uploads.storage import get_private_clinical_storage
 from users.clinical_authority import exact_clinical_authority
 from rest_framework.exceptions import PermissionDenied
 
+from .findings_library import TARGETED_FINDINGS, TARGETED_FINDINGS_VERSION
 from .models import EyeHealthScreeningReport, EyeHealthScreeningReportVersion
 
 
@@ -61,20 +63,6 @@ EDITABLE_FIELDS = (
     "selected_ocular_investigation_ids",
 )
 
-STRUCTURED_OPTIONS = {
-    "fundus_quality": {"good", "mildly_limited", "significantly_limited", "ungradable", ""},
-    "optic_disc": {"no_concerning_feature", "symmetrical_cupping", "asymmetrical_cupping", "possible_physiological_cupping", "rim_thinning_notching", "disc_haemorrhage", "other"},
-    "retinal_vessels": {"no_concerning_feature", "av_nicking", "vascular_attenuation", "other"},
-    "retina_macula": {"no_visible_abnormality", "retinal_haemorrhage", "retinal_exudate", "cotton_wool_spot", "macular_concern", "other"},
-    "visual_field_reliability": {"reliable", "reduced_reliability", "unreliable", "unable_to_assess", "not_performed", ""},
-    "visual_field_result": {"within_expected_limits", "essentially_full", "localized_reduction", "generalized_reduction", "significant_abnormality", "inconclusive", "not_performed", ""},
-    "ght": {"within_normal_limits", "borderline", "outside_normal_limits", "unavailable", ""},
-    "iop_interpretation": {"within_expected_range", "raised", "asymmetrical", "unavailable", "other", ""},
-    "visual_acuity_interpretation": {"within_expected_range", "reduced_right", "reduced_left", "reduced_both", "asymmetrical", "unable_to_assess", "other", ""},
-    "clinical_interpretation": {"no_immediate_concern", "possible_physiological_cupping", "glaucoma_risk_features", "further_assessment", "urgent_ophthalmology", "inconclusive_repeat", "other", ""},
-}
-
-
 def normalise_structured_findings(value):
     if value in (None, ""):
         return {}
@@ -83,12 +71,12 @@ def normalise_structured_findings(value):
     result = {}
     for key in ("fundus_quality", "iop_interpretation", "visual_acuity_interpretation", "clinical_interpretation"):
         selected = str(value.get(key) or "").strip()
-        if selected not in STRUCTURED_OPTIONS[key]:
+        if selected not in TARGETED_FINDINGS[key]:
             raise ValidationError(f"Invalid structured finding: {key}.")
         result[key] = selected
     for key in ("optic_disc", "retinal_vessels", "retina_macula"):
         selected = value.get(key) or []
-        if not isinstance(selected, list) or any(item not in STRUCTURED_OPTIONS[key] for item in selected):
+        if not isinstance(selected, list) or any(item not in TARGETED_FINDINGS[key] for item in selected):
             raise ValidationError(f"Invalid structured finding: {key}.")
         result[key] = list(dict.fromkeys(selected))
     exclusive_normal = {
@@ -108,7 +96,7 @@ def normalise_structured_findings(value):
         eye_result = {}
         for key in ("visual_field_reliability", "visual_field_result", "ght"):
             selected = str(source.get(key) or "").strip()
-            if selected not in STRUCTURED_OPTIONS[key]:
+            if selected not in TARGETED_FINDINGS[key]:
                 raise ValidationError(f"Invalid {eye}-eye structured finding: {key}.")
             eye_result[key] = selected
         for key in ("cup_to_disc_ratio", "vfi", "other_machine_values"):
@@ -335,6 +323,10 @@ def _attachment_manifest(report):
 
 def screening_snapshot(report, clinician):
     encounter = report.encounter
+    patient = encounter.patient
+    master_patient = patient.master_patient
+    right_va, right_va_method = primary_visual_acuity(encounter, "right")
+    left_va, left_va_method = primary_visual_acuity(encounter, "left")
     manifest, _fundus, _investigations = _attachment_manifest(report)
     location = encounter.assessment_location_snapshot or {}
     structured_findings = normalise_structured_findings(report.structured_findings)
@@ -351,20 +343,28 @@ def screening_snapshot(report, clinician):
         "fundus": bool(report.right_fundus_result or report.left_fundus_result or report.selected_fundus_upload_ids),
     }
     snapshot = {
-        "schema_version": 2,
+        "schema_version": 3,
+        "findings_library_version": TARGETED_FINDINGS_VERSION,
         "service_package": encounter.service_package,
         "encounter_reference": encounter.encounter_id,
         "assessment_date": encounter.encounter_date.isoformat(),
+        "patient_identity": {
+            "name": f"{patient.first_name} {patient.last_name}".strip(),
+            "reference": master_patient.sentinel_patient_id if master_patient else patient.patient_id,
+            "age_at_assessment": age_at_assessment(patient.date_of_birth, encounter.encounter_date),
+        },
         "assessment_location": location,
         "tests": tests,
         "right": {
-            "visual_acuity": encounter.right_corrected_pinhole_va or encounter.right_unaided_va or encounter.visual_acuity_right,
+            "visual_acuity": right_va,
+            "visual_acuity_method": right_va_method,
             "iop": encounter.iop_before_dilation_right or encounter.iop_after_dilation_right,
             "visual_field": report.right_visual_field_result,
             "fundus": report.right_fundus_result,
         },
         "left": {
-            "visual_acuity": encounter.left_corrected_pinhole_va or encounter.left_unaided_va or encounter.visual_acuity_left,
+            "visual_acuity": left_va,
+            "visual_acuity_method": left_va_method,
             "iop": encounter.iop_before_dilation_left or encounter.iop_after_dilation_left,
             "visual_field": report.left_visual_field_result,
             "fundus": report.left_fundus_result,
@@ -457,6 +457,7 @@ def build_screening_pdf(report, snapshot, audience="patient"):
         spaceAfter=0,
         spaceBefore=0,
     )
+    patient_identity = snapshot.get("patient_identity")
     result_rows = [["Test", "Right eye", "Left eye"]]
     for key, label in (
         ("visual_acuity", "Visual acuity"),
@@ -466,11 +467,19 @@ def build_screening_pdf(report, snapshot, audience="patient"):
     ):
         if snapshot["tests"].get(key):
             value_key = "visual_field" if key == "visual_fields" else key
+            eye_values = []
+            for eye in ("right", "left"):
+                value = snapshot[eye].get(value_key)
+                method = snapshot[eye].get("visual_acuity_method") if value_key == "visual_acuity" else None
+                eye_values.append(f"{value} ({method})" if value and method else value)
             result_rows.append([
                 Paragraph(_display(label), result_cell),
-                Paragraph(_display(snapshot["right"].get(value_key)), result_cell),
-                Paragraph(_display(snapshot["left"].get(value_key)), result_cell),
+                *(Paragraph(_display(value), result_cell) for value in eye_values),
             ])
+    patient_name = patient_identity["name"] if patient_identity else f"{patient.first_name} {patient.last_name}".strip()
+    patient_reference = patient_identity["reference"] if patient_identity else patient.patient_id
+    if patient_identity and patient_identity["age_at_assessment"] is not None:
+        patient_name = f"{patient_name} (age at assessment: {patient_identity['age_at_assessment']})"
     story = [
         header,
         Paragraph(
@@ -479,7 +488,7 @@ def build_screening_pdf(report, snapshot, audience="patient"):
             title,
         ), Spacer(1, 5*mm),
         Table([
-            ["Patient", Paragraph(_display(f"{patient.first_name} {patient.last_name}".strip()), small), "Reference", Paragraph(_display(patient.patient_id), small)],
+            ["Patient", Paragraph(_display(patient_name), small), "Reference", Paragraph(_display(patient_reference), small)],
             ["Assessment", Paragraph(_display(report.encounter.encounter_id), small), "Date", Paragraph(_display(snapshot["assessment_date"]), small)],
             ["Assessment location", Paragraph(_display(location_text), small), "Tests included", Paragraph(_display(", ".join(tests)), small)],
         ], colWidths=[30*mm, 62*mm, 28*mm, 54*mm], style=TableStyle([
