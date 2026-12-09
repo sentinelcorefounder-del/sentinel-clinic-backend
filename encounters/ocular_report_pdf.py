@@ -9,6 +9,7 @@ from reportlab.platypus import (
     Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 )
 from organizations.report_branding import resolve_report_branding
+from reports.findings_library import ocular_findings_lines
 from .measurements import age_at_assessment, primary_visual_acuity
 
 
@@ -163,6 +164,11 @@ def build_ocular_report_pdf(assessment, *, audience="clinician", draft=False, en
             ("Your next steps", _clinical_value(assessment, "management_plan")),
             ("Follow-up", management_labels.get(management_outcome, management_outcome)),
         ]
+    elif enhanced:
+        version = _signed_version(assessment)
+        lines = (version.clinical_snapshot.get("structured_findings_lines", []) if version
+                 else ocular_findings_lines(assessment.structured_findings))
+        sections.extend(("Recorded finding", line) for line in lines)
     acuity = []
     for eye, label in (("right", "RE/OD"), ("left", "LE/OS")):
         value, method = primary_visual_acuity(encounter, eye)

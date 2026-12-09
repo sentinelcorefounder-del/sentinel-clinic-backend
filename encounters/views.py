@@ -31,6 +31,7 @@ from organizations.services.branches import (
 from referrals.models import HospitalReferral
 from users.clinical_authority import exact_clinical_authority
 from reports.eye_health import professional_snapshot
+from reports.findings_library import OCULAR_FINDINGS_VERSION, ocular_findings_lines
 from reports.permissions import has_internal_ops_authority
 from reports.models import (
     EyeHealthScreeningReport, EyeHealthScreeningReportVersion, PatientReportDelivery,
@@ -1120,6 +1121,9 @@ class OcularDiagnosticAssessmentDetailView(
                 "fundus_findings": assessment.fundus_findings,
                 "visual_field_summary": assessment.visual_field_summary,
                 "tonometry_summary": assessment.tonometry_summary,
+                "structured_findings": assessment.structured_findings,
+                "findings_catalogue_version": OCULAR_FINDINGS_VERSION,
+                "structured_findings_lines": list(ocular_findings_lines(assessment.structured_findings)),
                 "impression": assessment.impression,
                 "management_plan": assessment.management_plan,
                 "management_outcome": assessment.management_outcome,

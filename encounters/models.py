@@ -451,6 +451,7 @@ class OcularDiagnosticAssessment(models.Model):
     fundus_findings = models.TextField(blank=True, default="")
     visual_field_summary = models.TextField(blank=True, default="")
     tonometry_summary = models.TextField(blank=True, default="")
+    structured_findings = models.JSONField(default=dict, blank=True)
     impression = models.TextField(blank=True, default="")
     management_plan = models.TextField(blank=True, default="")
     management_outcome = models.CharField(

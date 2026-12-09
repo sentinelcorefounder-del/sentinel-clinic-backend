@@ -907,12 +907,18 @@ class OcularDiagnosticWorkflowTests(TestCase):
             user=self.user, display_name="Synthetic Optometrist", professional_role="Optometrist",
             registration_number="SYN-TEST", is_verified=True,
         )
-        result = self.client.patch(f"/api/encounters/{encounter.pk}/ocular-assessment/", {
+        sign_url = f"/api/encounters/{encounter.pk}/ocular-assessment/"
+        findings = {"right": {"optic_disc": "disc_haemorrhage"}, "left": {"visual_field": "unreliable"}}
+        invalid = self.client.patch(sign_url, {"structured_findings": {
+            **findings, "both": {"optic_disc": "rim_thinning_notching"},
+        }}, format="json")
+        self.assertEqual(invalid.status_code, 400, invalid.data)
+        result = self.client.patch(sign_url, {
             "impression": "Synthetic assessment", "management_plan": "Synthetic review plan",
-            "management_outcome": "monitor",
+            "management_outcome": "monitor", "structured_findings": findings,
         }, format="json")
         self.assertEqual(result.status_code, 200, result.data)
-        sign_url = f"/api/encounters/{encounter.pk}/ocular-assessment/"
+        self.assertEqual(self.client.get(sign_url).data["structured_findings"], findings)
         sign_request = {"mark_complete": True, "expected_updated_at": result.data["updated_at"]}
         self.assertEqual(self.client.patch(sign_url, {"mark_complete": True}, format="json").status_code, 400)
         self.assertEqual(self.client.patch(sign_url, sign_request, format="json").status_code, 400)
@@ -933,6 +939,12 @@ class OcularDiagnosticWorkflowTests(TestCase):
         url = f"/api/encounters/{encounter.pk}/ocular-assessment/pdf/"
         self.assertEqual(self.client.get(url).status_code, 409)
         original = assessment.current_version
+        self.assertEqual(original.clinical_snapshot["structured_findings"], findings)
+        self.assertEqual(original.clinical_snapshot["findings_catalogue_version"], "ocular-findings-v1")
+        self.assertEqual(original.clinical_snapshot["structured_findings_lines"], [
+            "RE/OD · Optic disc: Optic disc haemorrhage observed",
+            "LE/OS · Visual field: Visual field unreliable",
+        ])
         correction_url = f"/api/encounters/{encounter.pk}/ocular-assessment/correction/"
         correction = self.client.post(correction_url, {
             "expected_version": original.pk, "reason": "Synthetic correction",

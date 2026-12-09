@@ -21,3 +21,27 @@ _TARGETED_FIELDS_V1 = {
 TARGETED_FINDINGS = MappingProxyType({
     field: frozenset(values) for field, values in _TARGETED_FIELDS_V1.items()
 })
+
+
+OCULAR_FINDINGS_VERSION = "ocular-findings-v1"
+OCULAR_EYE_SCOPES = (("right", "RE/OD"), ("left", "LE/OS"), ("both", "Both eyes"))
+OCULAR_FINDINGS = (
+    ("anterior_segment", "Anterior segment", (("not_examined", "Anterior segment not examined"),)),
+    ("optic_disc", "Optic disc", (("disc_haemorrhage", "Optic disc haemorrhage observed"), ("rim_thinning_notching", "Rim thinning or notching observed"))),
+    ("retinal_vessels", "Retinal vessels", (("av_nicking", "Arteriovenous nicking observed"), ("vascular_attenuation", "Vascular attenuation observed"))),
+    ("retina_macula", "Retina and macula", (("retinal_haemorrhage", "Retinal haemorrhage observed"), ("retinal_exudate", "Retinal exudate observed"), ("cotton_wool_spot", "Cotton-wool spot observed"), ("ungradable", "Retinal image ungradable"))),
+    ("visual_field", "Visual field", (("unreliable", "Visual field unreliable"), ("inconclusive", "Visual field inconclusive"), ("not_performed", "Visual field not performed"))),
+    ("oct", "OCT", (("not_performed", "OCT not performed"),)),
+    ("tonometry", "Tonometry", (("not_recorded", "Intraocular pressure not recorded"),)),
+    ("visual_acuity", "Visual acuity", (("not_recorded", "Visual acuity not recorded"),)),
+)
+OCULAR_COMMON_CHOICES = (("unable_to_assess", "Unable to assess"), ("other", "Other — see clinical notes"))
+
+
+def ocular_findings_lines(findings):
+    for eye, eye_label in OCULAR_EYE_SCOPES:
+        selections = (findings or {}).get(eye, {})
+        for category, category_label, choices in OCULAR_FINDINGS:
+            label = dict(choices + OCULAR_COMMON_CHOICES).get(selections.get(category))
+            if label:
+                yield f"{eye_label} · {category_label}: {label}"

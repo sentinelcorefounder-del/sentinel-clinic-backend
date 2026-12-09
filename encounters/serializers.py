@@ -1,5 +1,6 @@
 from rest_framework import serializers
 from audit.services import record_encounter_draft_save
+from reports.findings_library import OCULAR_COMMON_CHOICES, OCULAR_EYE_SCOPES, OCULAR_FINDINGS, OCULAR_FINDINGS_VERSION
 from .laterality import eye_display_order
 from .measurements import age_at_assessment
 from .models import (
@@ -93,6 +94,29 @@ class OcularAIReviewSerializer(serializers.ModelSerializer):
 
 class OcularDiagnosticAssessmentSerializer(serializers.ModelSerializer):
     completed_by_display = serializers.SerializerMethodField()
+    findings_catalogue = serializers.SerializerMethodField()
+
+    def get_findings_catalogue(self, obj):
+        return {
+            "version": OCULAR_FINDINGS_VERSION,
+            "scopes": OCULAR_EYE_SCOPES,
+            "categories": [(code, label, choices + OCULAR_COMMON_CHOICES) for code, label, choices in OCULAR_FINDINGS],
+        }
+
+    def validate_structured_findings(self, value):
+        allowed_scopes = dict(OCULAR_EYE_SCOPES)
+        allowed_categories = {code: dict(choices + OCULAR_COMMON_CHOICES) for code, _, choices in OCULAR_FINDINGS}
+        if not isinstance(value, dict) or set(value) - set(allowed_scopes):
+            raise serializers.ValidationError("Choose a supported eye for each finding.")
+        for selections in value.values():
+            if not isinstance(selections, dict) or set(selections) - set(allowed_categories):
+                raise serializers.ValidationError("Choose a supported findings category.")
+            for category, code in selections.items():
+                if not isinstance(code, str) or code not in allowed_categories[category]:
+                    raise serializers.ValidationError("Choose a supported finding for the category.")
+        if set(value.get("both", {})) & (set(value.get("right", {})) | set(value.get("left", {}))):
+            raise serializers.ValidationError("Use bilateral or separate eye findings for a category.")
+        return {eye: value[eye] for eye in allowed_scopes if value.get(eye)}
 
     def update(self, instance, validated_data):
         changed = any(getattr(instance, field) != value for field, value in validated_data.items())
@@ -110,6 +134,7 @@ class OcularDiagnosticAssessmentSerializer(serializers.ModelSerializer):
             "visual_acuity_performed", "anterior_eye_assessment_performed",
             "presenting_complaint", "ocular_history", "anterior_eye_findings",
             "fundus_findings", "visual_field_summary", "tonometry_summary",
+            "structured_findings", "findings_catalogue",
             "impression", "management_plan", "management_outcome",
             "report_layout", "selected_fundus_upload_ids",
             "selected_ocular_investigation_ids", "attachment_captions",
