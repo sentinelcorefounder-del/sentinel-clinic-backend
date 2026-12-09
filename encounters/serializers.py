@@ -1,6 +1,9 @@
 from rest_framework import serializers
 from audit.services import record_encounter_draft_save
-from reports.findings_library import OCULAR_COMMON_CHOICES, OCULAR_EYE_SCOPES, OCULAR_FINDINGS, OCULAR_FINDINGS_VERSION
+from reports.findings_library import (
+    DIABETIC_FINDINGS, DIABETIC_FINDINGS_VERSION, OCULAR_FINDINGS, OCULAR_FINDINGS_VERSION,
+    findings_catalogue, normalise_eye_findings,
+)
 from .laterality import eye_display_order
 from .measurements import age_at_assessment
 from .models import (
@@ -97,26 +100,13 @@ class OcularDiagnosticAssessmentSerializer(serializers.ModelSerializer):
     findings_catalogue = serializers.SerializerMethodField()
 
     def get_findings_catalogue(self, obj):
-        return {
-            "version": OCULAR_FINDINGS_VERSION,
-            "scopes": OCULAR_EYE_SCOPES,
-            "categories": [(code, label, choices + OCULAR_COMMON_CHOICES) for code, label, choices in OCULAR_FINDINGS],
-        }
+        return findings_catalogue(OCULAR_FINDINGS_VERSION, OCULAR_FINDINGS)
 
     def validate_structured_findings(self, value):
-        allowed_scopes = dict(OCULAR_EYE_SCOPES)
-        allowed_categories = {code: dict(choices + OCULAR_COMMON_CHOICES) for code, _, choices in OCULAR_FINDINGS}
-        if not isinstance(value, dict) or set(value) - set(allowed_scopes):
-            raise serializers.ValidationError("Choose a supported eye for each finding.")
-        for selections in value.values():
-            if not isinstance(selections, dict) or set(selections) - set(allowed_categories):
-                raise serializers.ValidationError("Choose a supported findings category.")
-            for category, code in selections.items():
-                if not isinstance(code, str) or code not in allowed_categories[category]:
-                    raise serializers.ValidationError("Choose a supported finding for the category.")
-        if set(value.get("both", {})) & (set(value.get("right", {})) | set(value.get("left", {}))):
-            raise serializers.ValidationError("Use bilateral or separate eye findings for a category.")
-        return {eye: value[eye] for eye in allowed_scopes if value.get(eye)}
+        try:
+            return normalise_eye_findings(value, OCULAR_FINDINGS)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
 
     def update(self, instance, validated_data):
         changed = any(getattr(instance, field) != value for field, value in validated_data.items())
@@ -235,6 +225,7 @@ class EncounterWorkingNoteSerializer(serializers.ModelSerializer):
 
 
 class ScreeningEncounterSerializer(serializers.ModelSerializer):
+    diabetic_findings_catalogue = serializers.SerializerMethodField()
     patient_name = serializers.SerializerMethodField()
     sentinel_patient_id = serializers.SerializerMethodField()
     age_at_assessment = serializers.SerializerMethodField()
@@ -243,6 +234,10 @@ class ScreeningEncounterSerializer(serializers.ModelSerializer):
     report_progress = serializers.SerializerMethodField()
     clinical_activity = serializers.SerializerMethodField()
     combined_progress = serializers.SerializerMethodField()
+
+    def get_diabetic_findings_catalogue(self, encounter):
+        if encounter.includes_diabetic_screening:
+            return findings_catalogue(DIABETIC_FINDINGS_VERSION, DIABETIC_FINDINGS)
 
     def get_combined_progress(self, encounter):
         if encounter.programme != "combined_assessment":
@@ -373,6 +368,7 @@ class ScreeningEncounterSerializer(serializers.ModelSerializer):
             "can_edit_working_note",
             "report_progress",
             "combined_progress",
+            "diabetic_findings_catalogue",
             "clinical_activity",
             "encounter_date",
             "encounter_type",

@@ -265,6 +265,36 @@ class RetinalReportClinicalIntegrityTests(TestCase):
         self.assertEqual(edit.status_code, 403)
         self.assertEqual(self.client.delete(f"/api/reports/{report.pk}/").status_code, 405)
 
+    def test_diabetic_findings_preserve_distinct_eyes_and_existing_grades(self):
+        from io import BytesIO
+        from pypdf import PdfReader
+
+        report = StructuredReport.objects.get(pk=self.create_api().data["id"])
+        self.client.force_authenticate(self.optometrist)
+        url = f"/api/reports/{report.pk}/"
+        findings = {"left": {"retina_macula": "retinal_exudate"}, "right": {"retina_macula": "retinal_haemorrhage"}}
+        rejected = self.client.patch(url, {"expected_version": report.lock_version, "structured_findings": {
+            **findings, "both": {"retina_macula": "ungradable"},
+        }}, format="json")
+        self.assertEqual(rejected.status_code, 400)
+        saved = self.client.patch(url, {
+            "expected_version": report.lock_version, "structured_findings": findings,
+        }, format="json")
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual(saved.data["structured_findings"], findings)
+        report.refresh_from_db()
+        draft = self.client.get(f"{url}pdf/", {"preview": "1"})
+        self.assertEqual(draft.status_code, 200, getattr(draft, "data", None))
+        text = "\n".join(page.extract_text() for page in PdfReader(BytesIO(draft.content)).pages)
+        self.assertLess(text.index("Retinal haemorrhage observed"), text.index("Retinal exudate observed"))
+        signed = self.client.post(f"{url}submit-to-ops/", {"expected_version": report.lock_version}, format="json")
+        self.assertEqual(signed.status_code, 200, signed.data)
+        report.refresh_from_db()
+        snapshot = report.submitted_version.clinical_snapshot
+        self.assertEqual(snapshot["structured_findings"], findings)
+        self.assertEqual(snapshot["findings_catalogue_version"], "diabetic-findings-v1")
+        self.assertEqual((report.right_dr_grade, report.left_dr_grade), (snapshot["right_dr_grade"], snapshot["left_dr_grade"]))
+
     def test_legacy_baseline_can_be_author_unknown(self):
         report = StructuredReport.objects.create(
             report_id="RPT-LEGACY", encounter=self.encounter, patient=self.patient,

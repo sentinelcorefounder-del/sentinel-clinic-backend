@@ -21,6 +21,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 from organizations.report_branding import resolve_report_branding
+from .findings_library import DIABETIC_FINDINGS, eye_findings_lines
 
 REPORT_FORMATS = {"clinician", "patient", "hospital", "ops"}
 
@@ -585,6 +586,11 @@ class ReportPDFRenderer:
         ]
 
     def _clinician_story(self):
+        version = None if self.force_draft else self.report.issued_version
+        findings = (
+            version.clinical_snapshot.get("structured_findings_lines", []) if version else
+            list(eye_findings_lines(self.report.structured_findings, DIABETIC_FINDINGS))
+        )
         story = self._header(
             "Clinician Retinal Assessment Report",
             "Detailed clinical format",
@@ -604,6 +610,7 @@ class ReportPDFRenderer:
             Spacer(1, 8),
             self._section_title("Clinical findings"),
             self._clinical_findings_table(),
+            *[Paragraph(line, self.styles["Body"]) for line in findings],
             Spacer(1, 9),
             self._section_title("Outcome and follow-up"),
             self._outcome_table(),

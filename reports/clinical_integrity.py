@@ -12,6 +12,7 @@ from users.clinical_authority import (
 )
 
 from .audience_artifacts import read_pdf_artifact, store_pdf_artifacts
+from .findings_library import DIABETIC_FINDINGS, DIABETIC_FINDINGS_VERSION, eye_findings_lines
 from .models import (
     ReportClinicalResponsibility,
     ReportStatusEvent,
@@ -28,7 +29,7 @@ CLINICAL_FIELDS = (
     "recall_months", "recall_due_date", "recall_status", "recall_note",
     "generated_clinical_summary", "final_clinical_summary",
     "clinical_summary_overridden", "report_layout", "selected_fundus_upload_ids",
-    "selected_ocular_investigation_ids", "attachment_captions", "notes",
+    "selected_ocular_investigation_ids", "attachment_captions", "notes", "structured_findings",
 )
 EDITABLE_STATUSES = {"draft", "under_review", "returned_to_clinic", "ops_rejected"}
 
@@ -198,7 +199,12 @@ def clinical_snapshot(report):
     data = {}
     for field in CLINICAL_FIELDS:
         value = getattr(report, field)
+        if field == "structured_findings" and not value:
+            continue
         data[field] = value.isoformat() if hasattr(value, "isoformat") else value
+    if report.structured_findings:
+        data["findings_catalogue_version"] = DIABETIC_FINDINGS_VERSION
+        data["structured_findings_lines"] = list(eye_findings_lines(report.structured_findings, DIABETIC_FINDINGS))
     return data
 
 

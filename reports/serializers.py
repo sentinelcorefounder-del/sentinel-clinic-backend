@@ -1,5 +1,6 @@
 from rest_framework import serializers
 from audit.services import record_encounter_draft_save
+from .findings_library import DIABETIC_FINDINGS, normalise_eye_findings
 from .models import (
     PatientReportDelivery,
     ReportStatusEvent,
@@ -164,6 +165,12 @@ class StructuredReportSerializer(serializers.ModelSerializer):
     versions = StructuredReportVersionSerializer(many=True, read_only=True)
     clinical_responsibility = serializers.SerializerMethodField()
 
+    def validate_structured_findings(self, value):
+        try:
+            return normalise_eye_findings(value, DIABETIC_FINDINGS)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
+
     class Meta:
         model = StructuredReport
         extra_kwargs = {"encounter": {"validators": []}}
@@ -204,6 +211,7 @@ class StructuredReportSerializer(serializers.ModelSerializer):
             "selected_fundus_upload_ids",
             "selected_ocular_investigation_ids",
             "attachment_captions",
+            "structured_findings",
             "report_status",
             "notes",
             "submitted_to_ops_at",

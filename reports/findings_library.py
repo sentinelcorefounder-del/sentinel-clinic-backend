@@ -36,12 +36,44 @@ OCULAR_FINDINGS = (
     ("visual_acuity", "Visual acuity", (("not_recorded", "Visual acuity not recorded"),)),
 )
 OCULAR_COMMON_CHOICES = (("unable_to_assess", "Unable to assess"), ("other", "Other — see clinical notes"))
+DIABETIC_FINDINGS_VERSION = "diabetic-findings-v1"
+DIABETIC_FINDINGS = tuple(
+    entry for entry in OCULAR_FINDINGS
+    if entry[0] in {"optic_disc", "retinal_vessels", "retina_macula", "oct", "visual_acuity"}
+) + (("peripheral_retina", "Peripheral retina", (("not_examined", "Peripheral retina not examined"),)),)
 
 
-def ocular_findings_lines(findings):
+def findings_catalogue(version, categories):
+    return {
+        "version": version,
+        "scopes": OCULAR_EYE_SCOPES,
+        "categories": [(code, label, choices + OCULAR_COMMON_CHOICES) for code, label, choices in categories],
+    }
+
+
+def normalise_eye_findings(value, categories):
+    scopes = dict(OCULAR_EYE_SCOPES)
+    allowed = {code: dict(choices + OCULAR_COMMON_CHOICES) for code, _, choices in categories}
+    if not isinstance(value, dict) or set(value) - scopes.keys():
+        raise ValueError("Choose a supported eye for each finding.")
+    for selections in value.values():
+        if not isinstance(selections, dict) or set(selections) - allowed.keys():
+            raise ValueError("Choose a supported findings category.")
+        if any(not isinstance(code, str) or code not in allowed[category] for category, code in selections.items()):
+            raise ValueError("Choose a supported finding for the category.")
+    if set(value.get("both", {})) & (set(value.get("right", {})) | set(value.get("left", {}))):
+        raise ValueError("Use bilateral or separate eye findings for a category.")
+    return {eye: value[eye] for eye in scopes if value.get(eye)}
+
+
+def eye_findings_lines(findings, categories):
     for eye, eye_label in OCULAR_EYE_SCOPES:
         selections = (findings or {}).get(eye, {})
-        for category, category_label, choices in OCULAR_FINDINGS:
+        for category, category_label, choices in categories:
             label = dict(choices + OCULAR_COMMON_CHOICES).get(selections.get(category))
             if label:
                 yield f"{eye_label} · {category_label}: {label}"
+
+
+def ocular_findings_lines(findings):
+    return eye_findings_lines(findings, OCULAR_FINDINGS)

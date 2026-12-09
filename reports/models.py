@@ -160,6 +160,7 @@ class StructuredReport(models.Model):
     selected_fundus_upload_ids = models.JSONField(default=list, blank=True)
     selected_ocular_investigation_ids = models.JSONField(default=list, blank=True)
     attachment_captions = models.JSONField(default=dict, blank=True)
+    structured_findings = models.JSONField(default=dict, blank=True)
 
     report_status = models.CharField(
         max_length=30,
