@@ -11,7 +11,7 @@ from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import APIException, PermissionDenied
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.pagination import PageNumberPagination
 from rest_framework import serializers
@@ -1028,6 +1028,12 @@ class PatientEncounterListView(generics.ListAPIView):
         ).order_by("-created_at")
 
 
+class OcularDraftConflict(APIException):
+    status_code = 409
+    default_detail = "The ocular draft changed. Refresh the saved draft before editing again."
+    default_code = "stale_ocular_draft"
+
+
 class OcularDiagnosticAssessmentDetailView(
     generics.RetrieveUpdateAPIView
 ):
@@ -1073,8 +1079,22 @@ class OcularDiagnosticAssessmentDetailView(
             raise PermissionDenied("The clinician does not have access to the encounter branch.")
         if assessment.report_status in {"awaiting_ops", "ops_approved", "issued"}:
             raise PermissionDenied("This ocular report is locked while awaiting review or after issue.")
+        expected = self.request.data.get("expected_updated_at")
+        if expected is not None:
+            expected = serializers.DateTimeField().run_validation(expected)
+            if expected != assessment.updated_at:
+                raise OcularDraftConflict()
 
         complete = serializers.BooleanField().run_validation(self.request.data.get("mark_complete", False))
+        if complete and expected is not None:
+            preview = self.request.session.get(f"ocular_preview:{assessment.pk}")
+            changed = any(
+                getattr(assessment, field) != value for field, value in serializer.validated_data.items()
+            )
+            if changed or preview != [self.request.user.pk, assessment.updated_at.isoformat()]:
+                raise serializers.ValidationError({
+                    "detail": "Save and preview the current ocular draft before signing.",
+                })
         had_ai_review = encounter.ocular_ai_reviews.exists()
         previous_impression = assessment.impression
         previous_management = assessment.management_plan
@@ -1348,6 +1368,7 @@ class OcularDiagnosticAssessmentPDFView(APIView):
             assessment.signed_at = assessment.completed_at = None
             assessment.completed_by = None
             content = build_ocular_report_pdf(assessment, audience=audience, draft=True, enhanced=True)
+            request.session[f"ocular_preview:{assessment.pk}"] = [request.user.pk, assessment.updated_at.isoformat()]
         elif version and version.audience_artifacts:
             if assessment.report_status != "issued" or not financial_clean_pdf_ready(encounter):
                 return Response({"detail": "Signed report distribution is awaiting release clearance."}, status=409)

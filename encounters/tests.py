@@ -875,6 +875,20 @@ class OcularDiagnosticWorkflowTests(TestCase):
         self.assertIsNone(saved.data["signed_at"])
         self.assertEqual(activity.count(), 1)
 
+    def test_ocular_draft_revision_rejects_a_stale_editor(self):
+        encounter = self.create_ocular_encounter("STALE-EDITOR")
+        url = f"/api/encounters/{encounter.pk}/ocular-assessment/"
+        revision = self.client.get(url).data["updated_at"]
+        first = self.client.patch(url, {
+            "expected_updated_at": revision, "impression": "First saved draft",
+        }, format="json")
+        self.assertEqual(first.status_code, 200, first.data)
+        stale = self.client.patch(url, {
+            "expected_updated_at": revision, "impression": "Stale draft",
+        }, format="json")
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(self.client.get(url).data["impression"], "First saved draft")
+
     def test_signed_ocular_variants_are_bound_and_pass_release_gate(self):
         encounter = self.create_ocular_encounter("SIGNED-PDF")
         ClinicalProfessionalProfile.objects.create(
@@ -883,9 +897,16 @@ class OcularDiagnosticWorkflowTests(TestCase):
         )
         result = self.client.patch(f"/api/encounters/{encounter.pk}/ocular-assessment/", {
             "impression": "Synthetic assessment", "management_plan": "Synthetic review plan",
-            "management_outcome": "monitor", "mark_complete": True,
+            "management_outcome": "monitor",
         }, format="json")
         self.assertEqual(result.status_code, 200, result.data)
+        sign_url = f"/api/encounters/{encounter.pk}/ocular-assessment/"
+        sign_request = {"mark_complete": True, "expected_updated_at": result.data["updated_at"]}
+        self.assertEqual(self.client.patch(sign_url, sign_request, format="json").status_code, 400)
+        preview = self.client.get(f"{sign_url}pdf/", {"preview": "1", "report_format": "clinician"})
+        self.assertEqual(preview.status_code, 200)
+        signed = self.client.patch(sign_url, sign_request, format="json")
+        self.assertEqual(signed.status_code, 200, signed.data)
         assessment = OcularDiagnosticAssessment.objects.get(encounter=encounter)
         artifacts = assessment.current_version.audience_artifacts
         self.assertNotEqual(artifacts["patient"]["sha256"], artifacts["clinician"]["sha256"])
