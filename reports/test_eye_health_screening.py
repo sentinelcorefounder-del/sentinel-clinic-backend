@@ -214,6 +214,7 @@ class EyeHealthScreeningWorkflowTests(TestCase):
             # than one page; this test is about immutable finalisation, not layout.
             pages = PdfReader(BytesIO(source.read())).pages
             document = "\n".join(page.extract_text() for page in pages)
+            self.assertLess(document.index("Right eye (RE/OD)"), document.index("Left eye (LE/OS)"))
             self.assertLess(document.index("6/9 (pinhole)"), document.index("6/24 (unaided)"))
         denied = self.client.post(
             f"/api/reports/eye-health/encounter/{self.encounter.pk}/",

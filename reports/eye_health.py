@@ -17,7 +17,7 @@ from reportlab.pdfgen import canvas
 from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from encounters.clinical_assets import open_ocular_investigation
-from encounters.laterality import eye_display_order
+from encounters.laterality import eye_display_label, eye_display_order
 from encounters.measurements import age_at_assessment, primary_visual_acuity
 from organizations.report_branding import resolve_report_branding
 from uploads.clinical_assets import open_image_upload
@@ -457,7 +457,7 @@ def build_screening_pdf(report, snapshot, audience="patient"):
         spaceBefore=0,
     )
     patient_identity = snapshot.get("patient_identity")
-    result_rows = [["Test", "Right eye", "Left eye"]]
+    result_rows = [["Test", eye_display_label("right"), eye_display_label("left")]]
     for key, label in (
         ("visual_acuity", "Visual acuity"),
         ("iop", "Eye pressure (intraocular pressure)"),
@@ -592,7 +592,7 @@ def build_screening_pdf(report, snapshot, audience="patient"):
             Paragraph(_display(snapshot["advice"]), styles["BodyText"]),
         ])
     if audience == "clinician":
-        detail_rows = [["Clinical detail", "Right eye", "Left eye"]]
+        detail_rows = [["Clinical detail", eye_display_label("right"), eye_display_label("left")]]
         right, left = findings.get("right") or {}, findings.get("left") or {}
         for key, label in (
             ("visual_field_reliability", "Visual-field reliability"),
@@ -690,7 +690,7 @@ def _fundus_page(report, fundus, ids=None):
             buffer = BytesIO(source.read())
         buffers.append(buffer)
         story.extend([
-            Paragraph(f"{item.get_eye_laterality_display()} eye", styles["Heading2"]),
+            Paragraph(eye_display_label(item.eye_laterality, item.get_eye_laterality_display()), styles["Heading2"]),
             Image(buffer, width=165*mm, height=82*mm, kind="proportional"), Spacer(1, 3*mm),
         ])
     doc.build(story)
@@ -749,7 +749,7 @@ def _investigation_image_page(item, content):
         image_buffer = BytesIO(content)
         story = [
             Paragraph(
-                f"{item.get_investigation_type_display()} — {item.get_laterality_display()}",
+                f"{item.get_investigation_type_display()} — {eye_display_label(item.laterality, item.get_laterality_display())}",
                 styles["Heading1"],
             ),
             Spacer(1, 4*mm),
