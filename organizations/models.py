@@ -1,5 +1,6 @@
 from django.db import models
 from django.conf import settings
+from .timezones import validate_timezone_name
 
 
 class Organization(models.Model):
@@ -13,6 +14,7 @@ class Organization(models.Model):
     clinic_id = models.CharField(max_length=50, unique=True)
     name = models.CharField(max_length=255)
     contact_email = models.EmailField(blank=True)
+    timezone_name = models.CharField(max_length=64, default="UTC", validators=[validate_timezone_name])
     is_active = models.BooleanField(default=True)
     is_sentinel_treasury = models.BooleanField(
         default=False,

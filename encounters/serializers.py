@@ -217,6 +217,24 @@ class ScreeningEncounterSerializer(serializers.ModelSerializer):
     can_edit_working_note = serializers.SerializerMethodField()
     report_progress = serializers.SerializerMethodField()
     clinical_activity = serializers.SerializerMethodField()
+    combined_progress = serializers.SerializerMethodField()
+
+    def get_combined_progress(self, encounter):
+        if encounter.programme != "combined_assessment":
+            return None
+        diabetic = getattr(encounter, "structured_report", None)
+        targeted = getattr(encounter, "eye_health_report", None)
+        if targeted and targeted.status == "finalized":
+            targeted_status = targeted.review_status if targeted.review_status == "awaiting_ops" else "finalized"
+        elif targeted and targeted.correction_source_version_id:
+            targeted_status = "correction_in_progress"
+        else:
+            targeted_status = targeted.status if targeted else "not_started"
+        return {
+            "overall": encounter.screening_status,
+            "diabetic": diabetic.report_status if diabetic else "no_separate_report",
+            "targeted": targeted_status,
+        }
 
     def get_clinical_activity(self, encounter):
         if not hasattr(encounter, "worklist_intake_at"):
@@ -238,7 +256,12 @@ class ScreeningEncounterSerializer(serializers.ModelSerializer):
             ((time, actor) for time, actor in candidates if time),
             key=lambda item: (item[0], bool(item[1])),
         )
-        return {"modified_at": date.isoformat(), "modified_by": actor}
+        clinic = encounter.patient.assigned_clinic
+        return {
+            "modified_at": date.isoformat(),
+            "modified_by": actor,
+            "timezone": clinic.timezone_name if clinic else "UTC",
+        }
 
     def get_report_progress(self, encounter):
         if not hasattr(encounter, "worklist_delivery_status"):
@@ -324,6 +347,7 @@ class ScreeningEncounterSerializer(serializers.ModelSerializer):
             "working_note",
             "can_edit_working_note",
             "report_progress",
+            "combined_progress",
             "clinical_activity",
             "encounter_date",
             "encounter_type",
