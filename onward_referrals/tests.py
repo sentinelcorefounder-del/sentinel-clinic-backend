@@ -375,6 +375,11 @@ class OnwardReferralTests(TestCase):
         self.assertNotIn("email", first.patient_snapshot)
         self.assertNotIn("address", first.patient_snapshot)
         self.assertEqual(first.author_snapshot["registration_number"], "ODORBN-SYNTH-1")
+        self.assertEqual(first.clinical_source_snapshot["visual_acuity"], (
+            "RE/OD: 6/12 (corrected/pinhole method unspecified); "
+            "LE/OS: 6/9 (corrected/pinhole method unspecified)"
+        ))
+        self.assertEqual(first.clinical_source_snapshot["iop"], "RE/OD: 15; LE/OS: 14")
         with get_private_clinical_storage().open(first.pdf_object_key, "rb") as stored:
             rendered = stored.read()
         self.assertEqual(hashlib.sha256(rendered).hexdigest(), first.pdf_checksum_sha256)

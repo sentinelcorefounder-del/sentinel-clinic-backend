@@ -35,10 +35,12 @@ def synthetic_pdf(page_count=1):
     return output.getvalue()
 
 
-def labelled_pdf(label):
+def labelled_pdf(label, page_count=1):
     output = BytesIO()
     document = canvas.Canvas(output)
-    document.drawString(72, 720, label)
+    for _ in range(page_count):
+        document.drawString(72, 720, label)
+        document.showPage()
     document.save()
     return output.getvalue()
 
@@ -368,7 +370,7 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         original.refresh_from_db()
         self.assertEqual(original.clinical_snapshot["advice"], "Arrange a synthetic routine examination.")
 
-    def test_selected_visual_field_pdfs_preserve_order_pages_and_invalid_blocks(self):
+    def test_selected_visual_field_pdfs_put_right_eye_first_and_preserve_pages(self):
         png = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         )
@@ -383,12 +385,12 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         first = OcularInvestigation.objects.create(
             investigation_id="INV-VF-1", encounter=self.encounter, investigation_type="visual_field",
             laterality="right", original_filename="right.pdf",
-            file=SimpleUploadedFile("right.pdf", synthetic_pdf(2), content_type="application/pdf"),
+            file=SimpleUploadedFile("right.pdf", labelled_pdf("Synthetic right field", 2), content_type="application/pdf"),
         )
         second = OcularInvestigation.objects.create(
             investigation_id="INV-VF-2", encounter=self.encounter, investigation_type="visual_field",
             laterality="left", original_filename="left.pdf",
-            file=SimpleUploadedFile("left.pdf", synthetic_pdf(1), content_type="application/pdf"),
+            file=SimpleUploadedFile("left.pdf", labelled_pdf("Synthetic left field"), content_type="application/pdf"),
         )
         report = self.preview_and_finalize(self.save_draft(
             selected_fundus_upload_ids=[selected_image.pk],
@@ -399,14 +401,18 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         self.assertEqual([item["id"] for item in fundus], [selected_image.pk])
         self.assertNotIn(unselected_image.pk, [item["id"] for item in fundus])
         visual = [item for item in manifest if item["kind"] == "visual_field_pdf"]
-        self.assertEqual([item["id"] for item in visual], [second.pk, first.pk])
-        self.assertEqual([item["page_count"] for item in visual], [1, 2])
+        self.assertEqual([item["id"] for item in visual], [first.pk, second.pk])
+        self.assertEqual([item["page_count"] for item in visual], [2, 1])
         with get_private_clinical_storage().open(report.finalized_version.pdf_object_key, "rb") as source:
             merged = PdfReader(BytesIO(source.read()))
         # The sectioned assessment body now spans two pages for this fixture,
         # followed by one selected fundus page and the three selected visual-field
-        # PDF pages (1 + 2), so all selected attachments must still be preserved.
+        # PDF pages (2 + 1), so all selected attachments must still be preserved.
         self.assertEqual(len(merged.pages), 6)
+        self.assertEqual(
+            [page.extract_text().strip() for page in merged.pages[-3:]],
+            ["Synthetic right field", "Synthetic right field", "Synthetic left field"],
+        )
         other = ScreeningEncounter.objects.create(
             encounter_id="ENC-EYE-BAD-PDF", patient=self.patient, encounter_date=date.today(),
             programme="eye_health_screening", service_package=ScreeningEncounter.ServicePackage.EYE_HEALTH_SCREENING,

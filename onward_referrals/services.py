@@ -230,6 +230,24 @@ def _minimum_urgency(referral):
     return minimum
 
 
+def _referral_visual_acuity(encounter, eye, label):
+    corrected = getattr(encounter, f"{eye}_corrected_pinhole_va")
+    unaided = getattr(encounter, f"{eye}_unaided_va")
+    if corrected:
+        method = getattr(encounter, f"{eye}_va_method")
+        method_label = {"corrected": "corrected", "pinhole": "pinhole"}.get(
+            method, "corrected/pinhole method unspecified"
+        )
+        summary = f"{label}: {corrected} ({method_label})"
+        return f"{summary}, unaided {unaided}" if unaided else summary
+    if unaided:
+        return f"{label}: {unaided} (unaided)"
+    legacy = getattr(encounter, f"visual_acuity_{eye}")
+    if legacy:
+        return f"{label}: {legacy} (method not recorded)"
+    return f"{label}: Not recorded"
+
+
 def _snapshots(referral, version, responsibility):
     patient = referral.patient
     master = patient.master_patient
@@ -243,13 +261,14 @@ def _snapshots(referral, version, responsibility):
         "retinal_updated_at": retinal.updated_at.isoformat() if retinal else "",
         "ocular_outcome": ocular.management_outcome if ocular else "",
         "retinal_outcome": retinal.urgency_outcome if retinal else "",
-        "visual_acuity": (
-            f"Left corrected/pinhole: {referral.encounter.left_corrected_pinhole_va or 'Not recorded'}; "
-            f"left unaided: {referral.encounter.left_unaided_va or referral.encounter.visual_acuity_left or 'Not recorded'}; "
-            f"right corrected/pinhole: {referral.encounter.right_corrected_pinhole_va or 'Not recorded'}; "
-            f"right unaided: {referral.encounter.right_unaided_va or referral.encounter.visual_acuity_right or 'Not recorded'}"
+        "visual_acuity": "; ".join((
+            _referral_visual_acuity(referral.encounter, "right", "RE/OD"),
+            _referral_visual_acuity(referral.encounter, "left", "LE/OS"),
+        )),
+        "iop": (
+            f"RE/OD: {referral.encounter.iop_before_dilation_right or 'Not recorded'}; "
+            f"LE/OS: {referral.encounter.iop_before_dilation_left or 'Not recorded'}"
         ),
-        "iop": f"Left: {referral.encounter.iop_before_dilation_left or 'Not recorded'}; Right: {referral.encounter.iop_before_dilation_right or 'Not recorded'}",
         "dilation": referral.encounter.dilation_drops_used or referral.encounter.dilation_notes,
         "report_status": retinal.report_status if retinal else "",
     }

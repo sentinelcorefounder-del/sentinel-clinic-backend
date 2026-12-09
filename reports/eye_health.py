@@ -18,6 +18,7 @@ from reportlab.pdfgen import canvas
 from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from encounters.clinical_assets import open_ocular_investigation
+from encounters.laterality import eye_display_order
 from organizations.report_branding import resolve_report_branding
 from uploads.clinical_assets import open_image_upload
 from uploads.storage import get_private_clinical_storage
@@ -276,7 +277,7 @@ def _attachment_manifest(report):
     if len(investigations) != len(set(investigation_ids)):
         raise ValidationError("Every selected investigation must belong to this encounter and be eligible for this assessment report.")
     manifest = []
-    for item_id in fundus_ids:
+    for item_id in sorted(fundus_ids, key=lambda item_id: eye_display_order(fundus[item_id].eye_laterality)):
         item = fundus[item_id]
         with open_image_upload(item, "rb") as source:
             fundus_checksum = hashlib.sha256(source.read()).hexdigest()
@@ -287,7 +288,7 @@ def _attachment_manifest(report):
             "checksum_sha256": fundus_checksum,
         })
     total_pdf_pages = 0
-    for item_id in investigation_ids:
+    for item_id in sorted(investigation_ids, key=lambda item_id: eye_display_order(investigations[item_id].laterality)):
         item = investigations[item_id]
         with open_ocular_investigation(item, "rb") as source:
             content = source.read()
@@ -769,7 +770,7 @@ def _investigation_attachment_pdf(item, attachment):
 def build_complete_pdf(report, snapshot, audience="patient", draft=False, manifest=None):
     if manifest is None:
         manifest, fundus, investigations = _attachment_manifest(report)
-        fundus_ids = list(report.selected_fundus_upload_ids or [])
+        fundus_ids = [item["id"] for item in manifest if item["kind"] == "fundus"]
         investigation_ids = [
             item["id"] for item in manifest
             if item.get("kind") in {"visual_field_pdf", "investigation"}
