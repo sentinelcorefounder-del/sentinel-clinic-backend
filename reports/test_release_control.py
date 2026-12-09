@@ -578,6 +578,24 @@ class ReleaseControlTestCase(TestCase):
         self.client.force_authenticate(self.hospital_user)
         self.assertEqual(self.client.get(f"/api/reports/{report.id}/pdf/").status_code, 403)
 
+    def test_issued_audience_downloads_use_bound_version_after_live_identity_changes(self):
+        import hashlib
+
+        report = self.create_report()
+        self.submit(report)
+        self.assertEqual(self.issue(report).status_code, 200)
+        self.assertEqual(self.release(report).status_code, 200)
+        report.refresh_from_db()
+        artifact_map = report.issued_version.audience_artifacts
+        self.assertNotEqual(artifact_map["patient"]["sha256"], artifact_map["clinician"]["sha256"])
+        self.patient.first_name = "Changed after issue"
+        self.patient.save(update_fields=["first_name"])
+        self.client.force_authenticate(self.hospital_user)
+        for audience in ("patient", "clinician"):
+            response = self.client.get(f"/api/reports/{report.pk}/pdf/?report_format={audience}")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(hashlib.sha256(response.content).hexdigest(), artifact_map[audience]["sha256"])
+
     def test_legacy_ops_routes_delegate_to_canonical_transitions(self):
         report = self.create_report()
         self.submit(report)

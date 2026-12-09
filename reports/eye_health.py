@@ -4,7 +4,6 @@ from html import escape
 from io import BytesIO
 
 from django.core.exceptions import ValidationError
-from django.core.files.base import ContentFile
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -22,10 +21,10 @@ from encounters.laterality import eye_display_order
 from encounters.measurements import age_at_assessment, primary_visual_acuity
 from organizations.report_branding import resolve_report_branding
 from uploads.clinical_assets import open_image_upload
-from uploads.storage import get_private_clinical_storage
 from users.clinical_authority import exact_clinical_authority
 from rest_framework.exceptions import PermissionDenied
 
+from .audience_artifacts import read_pdf_artifact, store_pdf_artifacts
 from .findings_library import TARGETED_FINDINGS, TARGETED_FINDINGS_VERSION
 from .models import EyeHealthScreeningReport, EyeHealthScreeningReportVersion
 
@@ -812,6 +811,15 @@ def build_complete_pdf(report, snapshot, audience="patient", draft=False, manife
     return output.getvalue(), manifest
 
 
+def issued_screening_pdf(version, audience):
+    artifact = version.audience_artifacts.get(audience)
+    if artifact:
+        return read_pdf_artifact(artifact)
+    if audience == "patient" and version.pdf_object_key and version.pdf_checksum_sha256:
+        return read_pdf_artifact({"key": version.pdf_object_key, "sha256": version.pdf_checksum_sha256})
+    raise ValidationError("This signed version has no stored PDF for the selected audience.")
+
+
 @transaction.atomic
 def finalize_screening_report(report, *, user, expected_version, signoff_confirmed):
     report = EyeHealthScreeningReport.objects.select_for_update(of=("self",)).select_related(
@@ -840,32 +848,23 @@ def finalize_screening_report(report, *, user, expected_version, signoff_confirm
     checksum = hashlib.sha256(
         json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    # Keep the established patient-friendly bytes as the canonical stored copy.
-    # The clinician rendering is deterministic from this same immutable snapshot.
-    pdf, manifest = build_complete_pdf(report, snapshot, audience="patient", draft=False)
+    version_number = report.versions.count() + 1
+    documents = {
+        audience: build_complete_pdf(report, snapshot, audience=audience, manifest=manifest)[0]
+        for audience in ("patient", "clinician")
+    }
+    path = f"clinical-documents/eye-health-reports/encounter-{report.encounter_id}/v{version_number}"
+    artifacts = store_pdf_artifacts(path, documents)
+    patient_pdf = artifacts["patient"]
     version = EyeHealthScreeningReportVersion.objects.create(
-        report=report, version_number=report.versions.count() + 1,
+        report=report, version_number=version_number,
         clinical_snapshot=snapshot, checksum_sha256=checksum,
         clinician_snapshot=clinician, attachment_manifest=manifest, editor=user,
         purpose="correction" if report.correction_source_version_id else "initial",
         correction_note=report.correction_reason,
         source_version=report.correction_source_version,
-    )
-    key = f"clinical-documents/eye-health-reports/encounter-{report.encounter_id}/v{version.version_number}.pdf"
-    storage = get_private_clinical_storage()
-    pdf_checksum = hashlib.sha256(pdf).hexdigest()
-    if storage.exists(key):
-        with storage.open(key, "rb") as existing:
-            existing_checksum = hashlib.sha256(existing.read()).hexdigest()
-        if existing_checksum != pdf_checksum:
-            raise ValidationError("A conflicting finalized assessment report object already exists.")
-    else:
-        saved = storage.save(key, ContentFile(pdf))
-        if saved != key:
-            storage.delete(saved)
-            raise ValidationError("The finalized assessment report could not be stored safely.")
-    EyeHealthScreeningReportVersion.objects.filter(pk=version.pk).update(
-        pdf_object_key=key, pdf_checksum_sha256=pdf_checksum, pdf_size=len(pdf)
+        audience_artifacts=artifacts, pdf_object_key=patient_pdf["key"],
+        pdf_checksum_sha256=patient_pdf["sha256"], pdf_size=patient_pdf["size"],
     )
     requires_ops = bool(report.encounter.hospital_referral_id)
     report.status = report.Status.FINALIZED

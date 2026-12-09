@@ -1,7 +1,7 @@
 import hashlib
 import json
 
-from django.core.files.base import ContentFile
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 
@@ -11,6 +11,7 @@ from users.clinical_authority import (
     normalized_professional_credentials,
 )
 
+from .audience_artifacts import read_pdf_artifact, store_pdf_artifacts
 from .models import (
     ReportClinicalResponsibility,
     ReportStatusEvent,
@@ -264,38 +265,49 @@ def bind_issued_pdf(report, version, request=None):
 
     if version.pdf_object_key:
         return False
-    pdf = ReportPDFRenderer(report=report, request=request, report_format="clinician").build()
-    checksum = hashlib.sha256(pdf).hexdigest()
-    key = f"clinical-documents/retinal-reports/{report.report_id}/v{version.version_number}.pdf"
-    storage = get_private_clinical_storage()
-    created = False
-    if storage.exists(key):
-        with storage.open(key, "rb") as existing:
-            if hashlib.sha256(existing.read()).hexdigest() != checksum:
-                raise ValidationError("A conflicting issued report document already exists.")
-    else:
-        saved = storage.save(key, ContentFile(pdf))
-        created = True
-        if saved != key:
-            storage.delete(saved)
-            raise ValidationError("The private issued-report key could not be reserved safely.")
-    StructuredReportVersion.objects.filter(pk=version.pk).update(
-        pdf_object_key=key, pdf_checksum_sha256=checksum,
-        pdf_size=len(pdf), pdf_generated_at=timezone.now(),
-    )
-    version.pdf_object_key = key
-    version.pdf_checksum_sha256 = checksum
-    version.pdf_size = len(pdf)
-    version.pdf_generated_at = timezone.now()
-    return created
+    documents = {
+        audience: ReportPDFRenderer(report=report, request=request, report_format=audience).build()
+        for audience in ("patient", "clinician", "hospital", "ops")
+    }
+    path = f"clinical-documents/retinal-reports/{report.report_id}/v{version.version_number}"
+    try:
+        artifacts = store_pdf_artifacts(path, documents)
+    except DjangoValidationError as exc:
+        raise ValidationError(exc.messages) from exc
+    clinician = artifacts["clinician"]
+    fields = {
+        "audience_artifacts": artifacts,
+        "pdf_object_key": clinician["key"],
+        "pdf_checksum_sha256": clinician["sha256"],
+        "pdf_size": clinician["size"],
+        "pdf_generated_at": timezone.now(),
+    }
+    for name, value in fields.items():
+        setattr(version, name, value)
+    try:
+        StructuredReportVersion.objects.filter(pk=version.pk).update(**fields)
+    except Exception:
+        delete_bound_pdf(version)
+        raise
+    return True
+
+
+def issued_structured_pdf(version, audience):
+    artifact = version.audience_artifacts.get(audience)
+    if artifact:
+        return read_pdf_artifact(artifact)
+    if audience != "patient" and version.pdf_object_key and version.pdf_checksum_sha256:
+        return read_pdf_artifact({"key": version.pdf_object_key, "sha256": version.pdf_checksum_sha256})
+    raise DjangoValidationError("This signed version has no stored PDF for the selected audience.")
 
 
 def delete_bound_pdf(version):
-    if version and version.pdf_object_key:
-        try:
-            get_private_clinical_storage().delete(version.pdf_object_key)
-        except Exception:
-            pass
+    if version:
+        for artifact in version.audience_artifacts.values():
+            try:
+                get_private_clinical_storage().delete(artifact["key"])
+            except OSError:
+                pass
 
 
 # Imported late to keep the role helper compact and avoid a broad branch-service change.

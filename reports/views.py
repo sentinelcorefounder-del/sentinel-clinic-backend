@@ -21,6 +21,7 @@ from rest_framework.views import APIView
 from audit.services import record_patient_event
 from common.tenant import get_user_organization
 from organizations.models import OrganizationProfile
+from organizations.services.branches import accessible_branch_ids
 from uploads.models import ImageUpload
 from .models import (
     EyeHealthScreeningReport, HistoricalReportDocument, ReportClinicalResponsibility,
@@ -35,7 +36,7 @@ from .clinical_integrity import (
     delete_bound_pdf,
     event_once,
     expected_version,
-    latest_version,
+    latest_version, issued_structured_pdf,
     require_responsible_clinician,
     sync_responsibility_to_verified_profile,
 )
@@ -53,7 +54,7 @@ from .serializers import (
 from .eye_health import (
     build_complete_pdf, finalize_screening_report, generate_suggested_wording,
     normalise_structured_findings, professional_snapshot, require_eye_health_authority,
-    screening_snapshot,
+    issued_screening_pdf, screening_snapshot,
 )
 from .referral_linking import (
     build_report_pdf_url,
@@ -945,6 +946,10 @@ class StructuredReportPDFView(APIView):
                     not is_hospital_user
                     and report.patient.assigned_clinic_id == org.id
                 )
+                if is_clinic_match:
+                    branch_ids = accessible_branch_ids(user, org)
+                    branch_id = report.encounter.service_branch_id or report.patient.assigned_branch_id
+                    is_clinic_match = branch_ids is None or branch_id in branch_ids
 
                 if not is_clinic_match and not is_hospital_match:
                     raise PermissionDenied("You cannot access this report.")
@@ -992,10 +997,19 @@ class StructuredReportPDFView(APIView):
         clean_ready = structured_clean_pdf_ready(
             report, hospital_referral=hospital_referral
         )
-        if clean_ready and report.report_status == "issued" and issued_version and issued_version.pdf_object_key:
-            from uploads.storage import get_private_clinical_storage
-            with get_private_clinical_storage().open(issued_version.pdf_object_key, "rb") as source:
-                pdf_bytes = source.read()
+        if report_format == "ops" and not has_internal_ops_authority(user):
+            report_format = "clinician"
+        legacy_render = bool(
+            clean_ready and issued_version and issued_version.legacy_pdf_unbound
+            and not issued_version.pdf_object_key and report_format != "patient"
+        )
+        if clean_ready and not legacy_render:
+            if not issued_version or not issued_version.pdf_object_key:
+                return Response({"detail": "No signed report artifact is available."}, status=409)
+            try:
+                pdf_bytes = issued_structured_pdf(issued_version, report_format)
+            except DjangoValidationError as exc:
+                return Response({"detail": exc.messages}, status=409)
             audit_clean_pdf_access(
                 actor=request.user, report_kind="diabetic_report", report_id=report.pk,
                 version_id=issued_version.pk, audience=report_format,
@@ -1287,7 +1301,6 @@ class EyeHealthScreeningPDFView(APIView):
 
     def get(self, request, pk):
         from uploads.access import can_access_clinical_asset
-        from uploads.storage import get_private_clinical_storage
         report = get_object_or_404(
             EyeHealthScreeningReport.objects.select_related(
                 "encounter__patient__assigned_clinic", "encounter__patient__assigned_branch",
@@ -1322,10 +1335,16 @@ class EyeHealthScreeningPDFView(APIView):
                 require_eye_health_authority(request.user, encounter)
         if not version:
             return Response({"detail": "No finalized assessment report is available."}, status=404)
-        content, _manifest = build_complete_pdf(
-            report, version.clinical_snapshot, audience=audience, draft=draft,
-            manifest=version.attachment_manifest,
-        )
+        try:
+            if draft:
+                content, _manifest = build_complete_pdf(
+                    report, version.clinical_snapshot, audience=audience, draft=True,
+                    manifest=version.attachment_manifest,
+                )
+            else:
+                content = issued_screening_pdf(version, audience)
+        except DjangoValidationError as exc:
+            return Response({"detail": exc.messages}, status=409)
         if not draft:
             audit_clean_pdf_access(
                 actor=request.user, report_kind="targeted_report", report_id=report.pk,
@@ -1403,7 +1422,6 @@ class CombinedScreeningBundleView(APIView):
     def get(self, request, encounter_id):
         from encounters.models import ScreeningEncounter
         from uploads.access import can_access_clinical_asset
-        from uploads.storage import get_private_clinical_storage
         encounter = get_object_or_404(
             ScreeningEncounter.objects.select_related(
                 "patient__assigned_clinic", "patient__assigned_branch", "service_branch",
@@ -1427,7 +1445,11 @@ class CombinedScreeningBundleView(APIView):
         referral = getattr(encounter, "hospital_referral", None)
         is_hospital = bool(user_org and user_org.organization_type == "hospital")
         if is_hospital:
-            if not referral or referral.source_hospital_id != user_org.id:
+            roles = set(request.user.groups.values_list("name", flat=True))
+            if (
+                not referral or referral.source_hospital_id != user_org.id
+                or not roles.intersection({"hospital_admin", "hospital_clinician"})
+            ):
                 raise PermissionDenied("You do not have access to this report bundle.")
             diabetic_referral = diabetic.hospital_referrals.filter(source_hospital=user_org).first()
             if not structured_clean_pdf_ready(diabetic, hospital_referral=diabetic_referral) or not targeted_clean_pdf_ready(screening, hospital_referral=referral):
@@ -1441,14 +1463,12 @@ class CombinedScreeningBundleView(APIView):
             if not structured_clean_pdf_ready(diabetic) or not targeted_clean_pdf_ready(screening):
                 return Response({"detail": "Clean report bundle is unavailable until completion and capture."}, status=402)
             screening_version = screening.finalized_version
-        storage = get_private_clinical_storage()
         writer = PdfWriter()
-        with storage.open(diabetic.issued_version.pdf_object_key, "rb") as source:
-            diabetic_content = source.read()
-        targeted_content, _manifest = build_complete_pdf(
-            screening, screening_version.clinical_snapshot, audience=audience, draft=False,
-            manifest=screening_version.attachment_manifest,
-        )
+        try:
+            diabetic_content = issued_structured_pdf(diabetic.issued_version, audience)
+            targeted_content = issued_screening_pdf(screening_version, audience)
+        except DjangoValidationError as exc:
+            return Response({"detail": exc.messages}, status=409)
         for content in (diabetic_content, targeted_content):
             for page in PdfReader(BytesIO(content), strict=True).pages:
                 writer.add_page(page)

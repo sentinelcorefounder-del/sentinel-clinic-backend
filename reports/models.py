@@ -438,6 +438,7 @@ class StructuredReportVersion(models.Model):
     version_number = models.PositiveIntegerField()
     snapshot_schema_version = models.PositiveSmallIntegerField(default=1)
     clinical_snapshot = models.JSONField(default=dict)
+    audience_artifacts = models.JSONField(default=dict, blank=True)
     checksum_sha256 = models.CharField(max_length=64)
     editor = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT,
@@ -573,6 +574,7 @@ class EyeHealthScreeningReportVersion(models.Model):
     checksum_sha256 = models.CharField(max_length=64)
     clinician_snapshot = models.JSONField(default=dict)
     attachment_manifest = models.JSONField(default=list, blank=True)
+    audience_artifacts = models.JSONField(default=dict, blank=True)
     editor = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
         related_name="eye_health_report_versions",

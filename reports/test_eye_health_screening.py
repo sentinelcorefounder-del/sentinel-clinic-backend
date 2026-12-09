@@ -276,6 +276,10 @@ class EyeHealthScreeningWorkflowTests(TestCase):
                 " ".join(page.extract_text() or "" for page in PdfReader(BytesIO(response.content)).pages),
             )
         report.refresh_from_db()
+        for audience, response in (("patient", clean_patient), ("clinician", clean_clinician)):
+            artifact = report.finalized_version.audience_artifacts[audience]
+            self.assertEqual(hashlib.sha256(response.content).hexdigest(), artifact["sha256"])
+        self.assertNotEqual(clean_patient.content, clean_clinician.content)
         self.assertEqual(report.finalized_version_id, version_id)
         self.assertEqual(report.versions.count(), 1)
 
@@ -540,9 +544,13 @@ class EyeHealthScreeningWorkflowTests(TestCase):
             },
         )
         response = self.client.get(
-            f"/api/reports/eye-health/combined/{self.encounter.pk}/bundle/"
+            f"/api/reports/eye-health/combined/{self.encounter.pk}/bundle/?report_format=clinician"
         )
         self.assertEqual(response.status_code, 200)
+        unavailable_patient_bundle = self.client.get(
+            f"/api/reports/eye-health/combined/{self.encounter.pk}/bundle/?report_format=patient"
+        )
+        self.assertEqual(unavailable_patient_bundle.status_code, 409)
         bundle = PdfReader(BytesIO(response.content))
         self.assertIn("UNCHANGED DIABETIC REPORT COMPONENT", bundle.pages[0].extract_text())
         self.assertIn("Diabetic Retinal and Glaucoma-Risk Assessment Report", bundle.pages[1].extract_text())
