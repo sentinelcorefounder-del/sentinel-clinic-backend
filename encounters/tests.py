@@ -1,5 +1,6 @@
 from datetime import date
 from decimal import Decimal
+import hashlib
 import tempfile
 
 from django.contrib.auth.models import Group, User
@@ -12,8 +13,9 @@ from unittest.mock import patch
 
 from organizations.models import Organization, OrganizationBranch, OrganizationProfile
 from patients.models import MasterPatient, Patient
-from users.models import UserBranchAccess, UserOrganization
+from users.models import ClinicalProfessionalProfile, UserBranchAccess, UserOrganization
 from finance.models import (
+    EncounterFinancialRecord,
     OrganizationWallet,
     PartnerContract,
     PricingRule,
@@ -872,6 +874,55 @@ class OcularDiagnosticWorkflowTests(TestCase):
         self.assertEqual(saved.data["impression"], "Synthetic impression")
         self.assertIsNone(saved.data["signed_at"])
         self.assertEqual(activity.count(), 1)
+
+    def test_signed_ocular_variants_are_bound_and_pass_release_gate(self):
+        encounter = self.create_ocular_encounter("SIGNED-PDF")
+        ClinicalProfessionalProfile.objects.create(
+            user=self.user, display_name="Synthetic Optometrist", professional_role="Optometrist",
+            registration_number="SYN-TEST", is_verified=True,
+        )
+        result = self.client.patch(f"/api/encounters/{encounter.pk}/ocular-assessment/", {
+            "impression": "Synthetic assessment", "management_plan": "Synthetic review plan",
+            "management_outcome": "monitor", "mark_complete": True,
+        }, format="json")
+        self.assertEqual(result.status_code, 200, result.data)
+        assessment = OcularDiagnosticAssessment.objects.get(encounter=encounter)
+        artifacts = assessment.current_version.audience_artifacts
+        self.assertNotEqual(artifacts["patient"]["sha256"], artifacts["clinician"]["sha256"])
+        url = f"/api/encounters/{encounter.pk}/ocular-assessment/pdf/"
+        self.assertEqual(self.client.get(url).status_code, 409)
+        original = assessment.current_version
+        correction_url = f"/api/encounters/{encounter.pk}/ocular-assessment/correction/"
+        correction = self.client.post(correction_url, {
+            "expected_version": original.pk, "reason": "Synthetic correction",
+        }, format="json")
+        self.assertEqual(correction.status_code, 200, correction.data)
+        self.assertEqual(correction.data["report_status"], "returned_to_clinic")
+        self.assertEqual(self.client.get(url, {"report_format": "patient", "preview": "1"}).status_code, 200)
+        reissued = self.client.patch(f"/api/encounters/{encounter.pk}/ocular-assessment/", {
+            "management_plan": "Revised synthetic plan", "mark_complete": True,
+        }, format="json")
+        self.assertEqual(reissued.status_code, 200, reissued.data)
+        assessment.refresh_from_db()
+        self.assertNotEqual(original.pk, assessment.current_version_id)
+        self.assertEqual(assessment.current_version.clinical_snapshot["source_version_id"], original.pk)
+        original.refresh_from_db()
+        self.assertEqual(original.audience_artifacts, artifacts)
+        artifacts = assessment.current_version.audience_artifacts
+        EncounterFinancialRecord.objects.update_or_create(encounter=encounter, defaults={
+            "status": EncounterFinancialRecord.Status.CAPTURED,
+            "financially_releasable": True, "captured_at": timezone.now(),
+        })
+        self.patient.first_name = "Later synthetic name"
+        self.patient.save(update_fields=["first_name"])
+        for audience in ("patient", "clinician"):
+            response = self.client.get(url, {"report_format": audience})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(hashlib.sha256(response.content).hexdigest(), artifacts[audience]["sha256"])
+        denied = self.client.post(correction_url, {
+            "expected_version": assessment.current_version_id, "reason": "Already accessed",
+        }, format="json")
+        self.assertEqual(denied.status_code, 409)
 
     def test_ocular_pdf_is_clinic_branded_and_excludes_ai_output(self):
         self.clinic.report_footer_note = "Independent clinical eye report."

@@ -251,7 +251,7 @@ class ScreeningEncounterListCreateView(generics.ListCreateAPIView):
             event_type__in=(
                 "screening_encounter_created", "clinical_intake_updated", "encounter_measurements_updated",
                 "service_package_corrected", "assessment_location_corrected",
-                "ocular_report_signed", "ocular_assessment_amended_after_ai_review",
+                "ocular_report_signed", "ocular_assessment_amended_after_ai_review", "ocular_correction_opened",
                 "clinical_asset_removed", "ocular_draft_saved", "eye_health_draft_saved",
             ),
         ).order_by("-occurred_at", "-pk")
@@ -1104,6 +1104,9 @@ class OcularDiagnosticAssessmentDetailView(
                 "selected_ocular_investigation_ids": list(assessment.selected_ocular_investigation_ids or []),
                 "attachment_captions": dict(assessment.attachment_captions or {}),
             }
+            if assessment.report_status == "returned_to_clinic" and assessment.current_version_id:
+                clinical_snapshot["source_version_id"] = assessment.current_version_id
+                clinical_snapshot["correction_reason"] = assessment.ops_review_note
             checksum = hashlib.sha256(
                 json.dumps({"clinical": clinical_snapshot, "clinician": clinician}, sort_keys=True, default=str).encode("utf-8")
             ).hexdigest()
@@ -1143,6 +1146,15 @@ class OcularDiagnosticAssessmentDetailView(
                 "submitted_to_ops_at", "submitted_to_ops_by", "ops_review_note",
                 "issued_at", "issued_by", "updated_at",
             ])
+            from reports.audience_artifacts import store_pdf_artifacts
+
+            documents = {
+                audience: build_ocular_report_pdf(assessment, audience=audience, enhanced=True)
+                for audience in ("patient", "clinician")
+            }
+            path = f"clinical-documents/ocular-reports/encounter-{encounter.pk}/v{version.version_number}"
+            artifacts = store_pdf_artifacts(path, documents)
+            OcularDiagnosticAssessmentVersion.objects.filter(pk=version.pk).update(audience_artifacts=artifacts)
             record_patient_event(
                 patient=encounter.patient,
                 event_key=f"encounter:{encounter.pk}:ocular-report-signed:v{version.version_number}",
@@ -1251,12 +1263,65 @@ class OcularDiagnosticAssessmentOpsReviewView(APIView):
         return Response(OcularDiagnosticAssessmentSerializer(assessment, context={"request": request}).data)
 
 
+class OcularDiagnosticAssessmentCorrectionView(OcularDiagnosticAssessmentDetailView):
+    http_method_names = ["post", "options"]
+
+    @transaction.atomic
+    def post(self, request, encounter_id):
+        from ops.models import OpsAuditLog
+
+        assessment = get_object_or_404(
+            self.get_queryset().select_for_update(of=("self",)), encounter_id=encounter_id,
+        )
+        encounter = assessment.encounter
+        clinic = encounter.patient.assigned_clinic
+        branch = encounter.service_branch or encounter.patient.assigned_branch
+        if not exact_clinical_authority(request.user) or not branch or not request.user.branch_access.filter(
+            branch__organization=clinic,
+        ).filter(Q(branch=branch) | Q(has_all_branch_access=True)).exists():
+            raise PermissionDenied("Clinical authority for the encounter branch is required.")
+        inputs = serializers.Serializer(data=request.data)
+        inputs.fields["reason"] = serializers.CharField(max_length=1000)
+        inputs.fields["expected_version"] = serializers.IntegerField(min_value=1)
+        inputs.is_valid(raise_exception=True)
+        reason = inputs.validated_data["reason"]
+        version = assessment.current_version
+        if not version or version.pk != inputs.validated_data["expected_version"]:
+            return Response({"detail": "The report version changed. Reload before correcting."}, status=409)
+        if (
+            assessment.report_status != "issued" or encounter.hospital_referral_id
+            or not version.audience_artifacts
+            or OpsAuditLog.objects.filter(
+                action="clean_report_accessed", entity_type="ocular_report",
+                entity_id=str(assessment.pk), metadata__report_version_id=version.pk,
+            ).exists()
+        ):
+            return Response({"detail": "This version requires formal amendment review."}, status=409)
+        assessment.report_status = "returned_to_clinic"
+        assessment.ops_review_note = reason
+        assessment.completed_at = None
+        assessment.completed_by = None
+        assessment.save(update_fields=["report_status", "ops_review_note", "completed_at", "completed_by", "updated_at"])
+        encounter.update_status_from_related_records()
+        record_patient_event(
+            patient=encounter.patient, encounter_id=encounter.encounter_id,
+            event_key=f"encounter:{encounter.pk}:ocular-correction:v{version.version_number}",
+            category="encounter", event_type="ocular_correction_opened",
+            title="Ocular report correction opened",
+            source_type="ocular_report", source_id=assessment.pk,
+            actor=request.user, organization=clinic, visibility="clinic_ops",
+            metadata={"version": version.version_number, "reason": reason},
+        )
+        return Response(self.get_serializer(assessment).data)
+
+
 class OcularDiagnosticAssessmentPDFView(APIView):
+    @transaction.atomic
     def get(self, request, encounter_id):
         org = get_user_clinic(request.user)
         if not org or org.organization_type != "clinic":
             raise PermissionDenied("You are not linked to a clinic.")
-        assessment = OcularDiagnosticAssessment.objects.select_related(
+        assessment = OcularDiagnosticAssessment.objects.select_for_update(of=("self",)).select_related(
             "encounter", "encounter__patient",
             "encounter__patient__assigned_clinic", "completed_by",
         ).filter(
@@ -1265,13 +1330,49 @@ class OcularDiagnosticAssessmentPDFView(APIView):
         ).first()
         if not assessment:
             raise PermissionDenied("Ocular assessment not found for this clinic.")
+        from reports.audience_artifacts import read_pdf_artifact
+        from reports.distribution import audit_clean_pdf_access, financial_clean_pdf_ready
+
+        encounter = assessment.encounter
+        branch_ids = accessible_branch_ids(request.user, org)
+        branch_id = encounter.service_branch_id or encounter.patient.assigned_branch_id
+        if branch_id and branch_ids is not None and branch_id not in branch_ids:
+            raise PermissionDenied("Ocular assessment not found for this branch.")
+        audience = request.query_params.get("report_format", "clinician")
+        if audience not in {"patient", "clinician"}:
+            return Response({"detail": "Report format must be patient or clinician."}, status=400)
+        version = assessment.current_version
+        if request.query_params.get("preview") == "1" and assessment.report_status in {"draft", "returned_to_clinic"}:
+            assessment.current_version = None
+            assessment.signer_snapshot = {}
+            assessment.signed_at = assessment.completed_at = None
+            assessment.completed_by = None
+            content = build_ocular_report_pdf(assessment, audience=audience, draft=True, enhanced=True)
+        elif version and version.audience_artifacts:
+            if assessment.report_status != "issued" or not financial_clean_pdf_ready(encounter):
+                return Response({"detail": "Signed report distribution is awaiting release clearance."}, status=409)
+            try:
+                content = read_pdf_artifact(version.audience_artifacts[audience])
+            except (ValidationError, KeyError):
+                return Response({"detail": "The signed PDF is unavailable."}, status=409)
+            audit_clean_pdf_access(
+                actor=request.user, report_kind="ocular_report", report_id=assessment.pk,
+                version_id=version.pk, audience=audience, context="internal",
+            )
+        elif assessment.completed_at or version:
+            if audience == "patient":
+                return Response({"detail": "This legacy report has no signed patient PDF."}, status=409)
+            content = build_ocular_report_pdf(assessment)
+        else:
+            content = build_ocular_report_pdf(assessment, audience=audience, draft=True, enhanced=True)
         response = HttpResponse(
-            build_ocular_report_pdf(assessment),
+            content,
             content_type="application/pdf",
         )
         response["Content-Disposition"] = (
-            f'inline; filename="{assessment.encounter.encounter_id}-ocular-report.pdf"'
+            f'inline; filename="{assessment.encounter.encounter_id}-ocular-{audience}-report.pdf"'
         )
+        response["Cache-Control"] = "private, no-store"
         return response
 
 

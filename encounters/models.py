@@ -526,6 +526,7 @@ class OcularDiagnosticAssessmentVersion(models.Model):
     )
     version_number = models.PositiveIntegerField()
     clinical_snapshot = models.JSONField(default=dict)
+    audience_artifacts = models.JSONField(default=dict, blank=True)
     clinician_snapshot = models.JSONField(default=dict)
     checksum_sha256 = models.CharField(max_length=64)
     signed_by = models.ForeignKey(

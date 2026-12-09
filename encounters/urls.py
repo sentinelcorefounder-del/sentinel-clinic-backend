@@ -7,6 +7,7 @@ from .views import (
     OcularDiagnosticAssessmentDetailView,
     OcularDiagnosticAssessmentOpsReviewView,
     OcularDiagnosticAssessmentPDFView,
+    OcularDiagnosticAssessmentCorrectionView,
     OcularInvestigationListCreateView,
     OcularInvestigationDetailView,
     OcularInvestigationContentView,
@@ -19,6 +20,7 @@ from .views import (
 )
 
 urlpatterns = [
+    path("<int:encounter_id>/ocular-assessment/correction/", OcularDiagnosticAssessmentCorrectionView.as_view(), name="ocular-report-correction"),
     path("", ScreeningEncounterListCreateView.as_view(), name="encounter-list-create"),
     path("worklist/", EncounterWorklistView.as_view(), name="encounter-worklist"),
     path("<int:pk>/", ScreeningEncounterDetailView.as_view(), name="encounter-detail"),

@@ -9,6 +9,7 @@ from reportlab.platypus import (
     Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 )
 from organizations.report_branding import resolve_report_branding
+from .measurements import age_at_assessment, primary_visual_acuity
 
 
 def _text(value, fallback="-"):
@@ -62,7 +63,7 @@ def _signer_snapshot_details(assessment):
         "qualifications": "",
     }
 
-def build_ocular_report_pdf(assessment):
+def build_ocular_report_pdf(assessment, *, audience="clinician", draft=False, enhanced=False):
     encounter = assessment.encounter
     patient = encounter.patient
     clinic = patient.assigned_clinic
@@ -119,12 +120,19 @@ def build_ocular_report_pdf(assessment):
         ("ALIGN", (1, 0), (1, 0), "RIGHT"),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
     ]))
-    story.extend([header, Paragraph("Comprehensive Ocular Assessment Report", styles["Title"]), Spacer(1, 5)])
+    title = "Your Eye Assessment" if audience == "patient" else "Comprehensive Ocular Assessment Report"
+    story.extend([header, Paragraph(title, styles["Title"]), Spacer(1, 5)])
+    if draft:
+        story.append(Paragraph("DRAFT — NOT FOR DISTRIBUTION", styles["ReportSection"]))
 
+    master = patient.master_patient
+    age = age_at_assessment(patient.date_of_birth, encounter.encounter_date)
     details = [
-        ["Patient", f"{patient.first_name} {patient.last_name}", "Date of birth", patient.date_of_birth],
-        ["Patient ID", patient.patient_id, "Assessment date", encounter.encounter_date],
-        ["Report reference", encounter.encounter_id, "Status", "Final" if assessment.completed_at else "Draft"],
+        ["Patient", f"{patient.first_name} {patient.last_name}",
+         "Age at assessment" if enhanced else "Date of birth",
+         (age if age is not None else "Not recorded") if enhanced else patient.date_of_birth],
+        ["Patient ID", master.sentinel_patient_id if enhanced and master else patient.patient_id, "Assessment date", encounter.encounter_date],
+        ["Report reference", encounter.encounter_id, "Status", "Final" if assessment.completed_at and not draft else "Draft"],
     ]
     details_table = Table(details, colWidths=[30 * mm, 56 * mm, 30 * mm, 56 * mm])
     details_table.setStyle(TableStyle([
@@ -149,6 +157,18 @@ def build_ocular_report_pdf(assessment):
         ("Management and referral plan", _clinical_value(assessment, "management_plan")),
         ("Outcome", management_labels.get(management_outcome, management_outcome)),
     ]
+    if audience == "patient":
+        sections = [
+            ("What your clinician found", _clinical_value(assessment, "impression")),
+            ("Your next steps", _clinical_value(assessment, "management_plan")),
+            ("Follow-up", management_labels.get(management_outcome, management_outcome)),
+        ]
+    acuity = []
+    for eye, label in (("right", "RE/OD"), ("left", "LE/OS")):
+        value, method = primary_visual_acuity(encounter, eye)
+        acuity.append(f"{label}: {value} ({method})" if value else f"{label}: Not recorded")
+    if enhanced:
+        sections.insert(0, ("Visual acuity", " · ".join(acuity)))
     for heading, value in sections:
         if value:
             story.extend([
@@ -183,7 +203,7 @@ def build_ocular_report_pdf(assessment):
 
     report_layout = _clinical_value(assessment, "report_layout", "text_only")
     pdf_attachments = []
-    if report_layout == "with_investigations":
+    if report_layout == "with_investigations" and audience == "clinician":
         fundus_ids = list(_clinical_value(assessment, "selected_fundus_upload_ids", []) or [])
         investigation_ids = list(_clinical_value(assessment, "selected_ocular_investigation_ids", []) or [])
         fundus = {
