@@ -40,7 +40,11 @@ def portfolio_register_rows(user, *, search, status):
     for kind, queryset in (
         ("targeted", EyeHealthScreeningReport.objects.all()),
         ("ocular", OcularDiagnosticAssessment.objects.filter(
-            ~Q(impression="", management_plan="", management_outcome=""),  # Exclude untouched auto-created records.
+            ~Q(
+                presenting_complaint="", ocular_history="", anterior_eye_findings="", fundus_findings="",
+                visual_field_summary="", tonometry_summary="", impression="", management_plan="",
+                management_outcome="", selected_fundus_upload_ids=[], selected_ocular_investigation_ids=[],
+            ),
         )),
     ):
         for report in scope(queryset):

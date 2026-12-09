@@ -510,11 +510,19 @@ class EyeHealthScreeningWorkflowTests(TestCase):
             encounter_date=self.encounter.encounter_date, service_branch=self.other_branch,
         )
         EyeHealthScreeningReport.objects.create(encounter=other)
+        ocular_encounter = ScreeningEncounter.objects.create(
+            encounter_id="ENC-REGISTER-OCULAR", patient=self.patient,
+            encounter_date=self.encounter.encounter_date, service_branch=self.branch,
+            programme="ocular_diagnostics", service_package=ScreeningEncounter.ServicePackage.COMPREHENSIVE_OCULAR,
+        )
+        ocular = OcularDiagnosticAssessment.objects.create(
+            encounter=ocular_encounter, anterior_eye_findings="Synthetic finding",
+        )
         response = self.client.get("/api/reports/clinic/", {"status": "draft"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
-            [(row["report_type"], row["id"]) for row in response.data],
-            [("targeted", report.pk)],
+            {(row["report_type"], row["id"]) for row in response.data},
+            {("targeted", report.pk), ("ocular", ocular.pk)},
         )
 
     def test_stale_draft_save_is_a_controlled_conflict(self):
