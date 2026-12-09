@@ -3,6 +3,7 @@ from datetime import date
 from django.contrib.auth.models import Group, User
 from rest_framework.test import APITestCase
 
+from audit.models import PatientTimelineEvent
 from encounters.models import ScreeningEncounter
 from organizations.models import Organization, OrganizationBranch
 from patients.models import Patient
@@ -136,6 +137,36 @@ class DiabeticRecallTests(APITestCase):
             response.data["recall_due_date"],
             date(2027, 8, 28),
         )
+
+    def test_recall_completion_requires_an_accessible_later_completed_assessment(self):
+        original = self.encounter()
+        follow_up = self.encounter()
+        other_branch = OrganizationBranch.objects.create(organization=self.clinic, branch_code="OTHER", name="Other")
+        ScreeningEncounter.objects.filter(pk=follow_up.pk).update(
+            screening_status="completed", encounter_date=date(2027, 8, 28), service_branch=other_branch,
+        )
+        recall = set_diabetic_recall(encounter=original, months=12, actor=self.user)
+        self.client.force_authenticate(self.user)
+        url = f"/api/reports/recalls/{recall.pk}/action/"
+        payload = {"action": "completed", "follow_up_reference": follow_up.encounter_id}
+        self.assertEqual(self.client.post(url, {"action": "completed"}, format="json").status_code, 400)
+        self.assertEqual(self.client.post(url, payload, format="json").status_code, 400)
+        ScreeningEncounter.objects.filter(pk=follow_up.pk).update(service_branch=self.branch, screening_status="in_progress")
+        self.assertEqual(self.client.post(url, payload, format="json").status_code, 400)
+        ScreeningEncounter.objects.filter(pk=follow_up.pk).update(screening_status="completed")
+        closed = self.client.post(url, payload, format="json")
+        self.assertEqual(closed.status_code, 200, closed.data)
+        self.assertEqual(self.client.post(url, payload, format="json").status_code, 200)
+        recall.refresh_from_db()
+        self.assertEqual(recall.follow_up_encounter_id, follow_up.pk)
+        self.assertEqual(recall.status, "completed")
+        self.assertEqual(PatientTimelineEvent.objects.filter(event_type="diabetic_recall_completed").count(), 1)
+        queue = self.client.get("/api/reports/recalls/", {"status": "completed"})
+        self.assertEqual(queue.data[0]["follow_up_reference"], follow_up.encounter_id)
+        ScreeningEncounter.objects.filter(pk=follow_up.pk).update(service_branch=other_branch)
+        queue = self.client.get("/api/reports/recalls/", {"status": "completed"})
+        self.assertTrue(queue.data[0]["follow_up_recorded"])
+        self.assertIsNone(queue.data[0]["follow_up_reference"])
 
     def test_all_relevant_templates_can_schedule_when_diabetic(self):
         templates = [

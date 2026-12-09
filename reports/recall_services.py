@@ -120,6 +120,7 @@ def set_diabetic_recall(*, encounter, months, actor=None, historical_report=None
             recall.note = note if note is not None else recall.note
             recall.updated_by = actor
             recall.contacted_at = recall.booked_at = recall.completed_at = recall.deferred_at = None
+            recall.follow_up_encounter = None
             recall.save()
 
         record_patient_event(

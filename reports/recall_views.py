@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.core.mail import send_mail
+from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -8,7 +9,9 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework import serializers
 
+from audit.services import record_patient_event
 from common.tenant import get_user_organization
 from organizations.services.branches import accessible_branch_ids
 from reports.permissions import has_internal_ops_authority
@@ -21,7 +24,7 @@ from .recall_services import calculate_diabetic_recall_live_status, set_diabetic
 
 def _scoped_recalls(request):
     qs = DiabeticRecall.objects.select_related(
-        "patient", "organization", "encounter", "encounter__service_branch", "historical_report"
+        "patient", "organization", "encounter", "encounter__service_branch", "historical_report", "follow_up_encounter"
     )
     if has_internal_ops_authority(request.user):
         return qs
@@ -35,7 +38,17 @@ def _scoped_recalls(request):
     return qs
 
 
-def _serialize(recall):
+def _serialize(recall, request):
+    follow_up_reference = None
+    if recall.follow_up_encounter_id:
+        follow_up = recall.follow_up_encounter
+        if has_internal_ops_authority(request.user):
+            follow_up_reference = follow_up.encounter_id
+        else:
+            branch_ids = accessible_branch_ids(request.user, recall.organization)
+            branch_id = follow_up.service_branch_id or recall.patient.assigned_branch_id
+            if branch_ids is None or branch_id in branch_ids:
+                follow_up_reference = follow_up.encounter_id
     return {
         "id": recall.id,
         "report_id": recall.historical_report.historical_report_id if recall.historical_report_id else recall.encounter.encounter_id,
@@ -52,6 +65,8 @@ def _serialize(recall):
         "recall_status": calculate_diabetic_recall_live_status(recall),
         "recall_note": recall.note,
         "base_date": recall.base_date,
+        "follow_up_reference": follow_up_reference,
+        "follow_up_recorded": bool(recall.follow_up_encounter_id),
     }
 
 
@@ -65,7 +80,7 @@ class RecallQueueView(APIView):
             live_status = calculate_diabetic_recall_live_status(recall)
             if status_filter and status_filter != "all" and live_status != status_filter:
                 continue
-            data.append(_serialize(recall))
+            data.append(_serialize(recall, request))
         return Response(data)
 
 
@@ -89,7 +104,7 @@ class EncounterRecallView(APIView):
     def get(self, request, encounter_id):
         encounter = self._encounter(request, encounter_id)
         recall = DiabeticRecall.objects.select_related("patient", "organization", "historical_report", "encounter").filter(encounter=encounter).first()
-        return Response(_serialize(recall) if recall else None)
+        return Response(_serialize(recall, request) if recall else None)
 
     def post(self, request, encounter_id):
         encounter = self._encounter(request, encounter_id)
@@ -109,25 +124,56 @@ class EncounterRecallView(APIView):
             detail = getattr(exc, "messages", None) or [str(exc)]
             return Response({"detail": detail}, status=400)
         recall = DiabeticRecall.objects.select_related("patient", "organization", "historical_report", "encounter").get(pk=recall.pk)
-        return Response(_serialize(recall))
+        return Response(_serialize(recall, request))
 
 
 class RecallActionView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @transaction.atomic
     def post(self, request, pk):
-        recall = _scoped_recalls(request).filter(pk=pk).first()
+        recall = _scoped_recalls(request).select_for_update(of=("self",)).filter(pk=pk).first()
         if not recall:
             return Response({"detail": "Recall not found."}, status=status.HTTP_404_NOT_FOUND)
         action = (request.data.get("action") or "").strip()
         note = (request.data.get("note") or "").strip()
         now = timezone.now()
+        if recall.status == "completed" and action != "completed":
+            return Response({"detail": "This recall is already completed."}, status=409)
         if action == "contacted":
             recall.status = "contacted"; recall.contacted_at = now
         elif action == "booked":
             recall.status = "booked"; recall.booked_at = now
         elif action == "completed":
-            recall.status = "completed"; recall.completed_at = now
+            if not (has_internal_ops_authority(request.user) or exact_clinical_authority(request.user)):
+                raise PermissionDenied("Clinical or Sentinel Ops authority is required to complete a recall.")
+            reference = serializers.CharField(max_length=30).run_validation(request.data.get("follow_up_reference"))
+            candidates = ScreeningEncounter.objects.filter(
+                encounter_id=reference, patient_id=recall.patient_id,
+                patient__assigned_clinic_id=recall.organization_id,
+                encounter_date__gt=recall.encounter.encounter_date, screening_status="completed",
+            ).filter(Q(service_branch__organization_id=recall.organization_id) | Q(service_branch__isnull=True))
+            if not has_internal_ops_authority(request.user):
+                branch_ids = accessible_branch_ids(request.user, recall.organization)
+                if branch_ids is not None:
+                    candidates = candidates.filter(Q(service_branch_id__in=branch_ids) | Q(service_branch__isnull=True, patient__assigned_branch_id__in=branch_ids))
+            follow_up = candidates.first()
+            if not follow_up:
+                return Response({"detail": "Choose an accessible, later completed assessment for this patient."}, status=400)
+            if recall.follow_up_encounter_id:
+                if recall.follow_up_encounter_id != follow_up.pk:
+                    return Response({"detail": "A different follow-up is already recorded."}, status=409)
+                return Response({"recall_id": recall.id, "recall_status": recall.status})
+            recall.follow_up_encounter = follow_up
+            recall.status = "completed"
+            recall.completed_at = recall.completed_at or now
+            record_patient_event(
+                patient=recall.patient, event_key=f"diabetic-recall:{recall.pk}:completion:{now.isoformat()}",
+                category="encounter", event_type="diabetic_recall_completed", title="Diabetic recall completed",
+                source_type="encounter", source_id=follow_up.pk, encounter_id=follow_up.encounter_id,
+                actor=request.user, organization=recall.organization, visibility="clinic_ops",
+                metadata={"recall_id": recall.pk, "source_encounter_id": recall.encounter_id, "note": note},
+            )
         elif action == "deferred":
             recall.status = "deferred"; recall.deferred_at = now
         elif action == "send_email":

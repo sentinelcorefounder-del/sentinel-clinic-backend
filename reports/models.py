@@ -632,6 +632,10 @@ class DiabeticRecall(models.Model):
     encounter = models.OneToOneField(
         ScreeningEncounter, on_delete=models.CASCADE, related_name="diabetic_recall"
     )
+    follow_up_encounter = models.ForeignKey(
+        ScreeningEncounter, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="completed_diabetic_recalls",
+    )
     organization = models.ForeignKey(
         "organizations.Organization", on_delete=models.PROTECT, related_name="diabetic_recalls"
     )
