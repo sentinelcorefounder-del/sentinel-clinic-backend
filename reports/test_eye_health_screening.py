@@ -163,6 +163,20 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         self.assertIsNone(report.finalized_version_id)
         self.assertFalse(report.versions.exists())
 
+    def test_ops_issued_register_includes_clinic_direct_targeted_report(self):
+        report = self.preview_and_finalize(self.save_draft())
+        self.assertIsNotNone(report.issued_at)
+        ops = self.make_user("targeted-register-ops", {"sentinel_ops"})
+        UserSecurityProfile.objects.create(user=ops, is_internal_sentinel_staff=True)
+        self.client.force_authenticate(ops)
+
+        listing = self.client.get("/api/ops/clinical-reports/", {"status": "issued"})
+        self.assertEqual(listing.status_code, 200, listing.data)
+        self.assertEqual(
+            [(row["kind"], row["id"], row["status"]) for row in listing.data],
+            [("eye_health", report.pk, "issued")],
+        )
+
     def test_draft_preview_finalization_freezes_outcome_advice_location_and_identity(self):
         birth_date = self.encounter.encounter_date.replace(year=self.encounter.encounter_date.year - 40, day=1)
         self.patient.date_of_birth = birth_date

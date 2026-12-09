@@ -1,4 +1,5 @@
 from django.db.models import Q
+from django.urls import reverse
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -6,7 +7,7 @@ from rest_framework.views import APIView
 
 from encounters.models import OcularDiagnosticAssessment
 from encounters.serializers import OcularDiagnosticAssessmentSerializer
-from reports.models import EyeHealthScreeningReport, StructuredReport
+from reports.models import EyeHealthScreeningReport, HistoricalReportDocument, StructuredReport
 from reports.permissions import has_internal_ops_authority
 from reports.serializers import EyeHealthScreeningReportSerializer
 
@@ -35,6 +36,7 @@ def _row(kind, object_id, encounter, status_value, submitted_at, signer_snapshot
         "id": object_id,
         "encounter_id": encounter.id,
         "encounter_reference": encounter.encounter_id,
+        "programme": encounter.programme,
         "patient_id": patient.id,
         "patient_reference": patient.patient_id,
         "patient_name": _patient_name(patient),
@@ -93,10 +95,12 @@ class OpsClinicalReportQueueView(APIView):
         if requested_status != "all":
             eye_status = (
                 EyeHealthScreeningReport.ReviewStatus.AWAITING_OPS if requested_status == "awaiting_ops"
-                else EyeHealthScreeningReport.ReviewStatus.APPROVED if requested_status == "issued"
                 else requested_status
             )
-            eye_health = eye_health.filter(review_status=eye_status)
+            if requested_status == "issued":
+                eye_health = eye_health.filter(issued_at__isnull=False, status=EyeHealthScreeningReport.Status.FINALIZED)
+            else:
+                eye_health = eye_health.filter(review_status=eye_status)
         if search:
             eye_health = eye_health.filter(
                 Q(encounter__encounter_id__icontains=search)
@@ -106,7 +110,8 @@ class OpsClinicalReportQueueView(APIView):
             )
         for report in eye_health.order_by("-submitted_to_ops_at", "-created_at")[:500]:
             signer = report.finalized_version.clinician_snapshot if report.finalized_version_id else {}
-            rows.append(_row("eye_health", report.id, report.encounter, report.review_status, report.submitted_to_ops_at, signer))
+            visible_status = "issued" if report.issued_at and report.status == EyeHealthScreeningReport.Status.FINALIZED else report.review_status
+            rows.append(_row("eye_health", report.id, report.encounter, visible_status, report.submitted_to_ops_at, signer))
 
         ocular = OcularDiagnosticAssessment.objects.select_related(
             "encounter__patient__assigned_clinic",
@@ -127,6 +132,25 @@ class OpsClinicalReportQueueView(APIView):
             signer = assessment.current_version.clinician_snapshot if assessment.current_version_id else assessment.signer_snapshot
             rows.append(_row("ocular", assessment.id, assessment.encounter, assessment.report_status, assessment.submitted_to_ops_at, signer))
 
+        if requested_status in {"all", "historical"}:
+            historical = HistoricalReportDocument.objects.select_related(
+                "encounter__patient__assigned_clinic", "encounter__hospital_referral__source_hospital",
+            )
+            if search:
+                historical = historical.filter(
+                    Q(historical_report_id__icontains=search)
+                    | Q(encounter__encounter_id__icontains=search)
+                    | Q(patient__patient_id__icontains=search)
+                    | Q(patient__first_name__icontains=search)
+                    | Q(patient__last_name__icontains=search)
+                )
+            for document in historical.order_by("-created_at", "-pk")[:500]:
+                row = _row("historical", document.pk, document.encounter, "historical", None)
+                row["report_reference"] = document.historical_report_id
+                row["report_date"] = document.report_date
+                row["document_url"] = request.build_absolute_uri(reverse("historical-report-content", args=[document.pk]))
+                row["recorded_at"] = document.created_at
+                rows.append(row)
         if ordering in {"name", "-name"}:
             rows.sort(key=lambda item: str(item.get("patient_name") or "").casefold(), reverse=ordering.startswith("-"))
         elif ordering in {"clinic", "-clinic"}:
@@ -134,7 +158,11 @@ class OpsClinicalReportQueueView(APIView):
         elif ordering in {"status", "-status"}:
             rows.sort(key=lambda item: str(item.get("status") or "").casefold(), reverse=ordering.startswith("-"))
         else:
-            rows.sort(key=lambda item: item["submitted_at"].timestamp() if item["submitted_at"] else 0, reverse=ordering != "submitted_at")
+            rows.sort(
+                key=lambda item: (item["submitted_at"] or item.get("recorded_at")).timestamp()
+                if (item["submitted_at"] or item.get("recorded_at")) else 0,
+                reverse=ordering != "submitted_at",
+            )
         return Response(rows[:500])
 
 

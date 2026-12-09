@@ -60,3 +60,31 @@ class HistoricalReportTests(APITestCase):
         response = self.client.post(f"/api/reports/historical/encounter/{self.encounter.pk}/", {"document": self.pdf(), "report_date": "2026-08-01", "hospital_visible": "false"}, format="multipart")
         self.assertEqual(response.status_code, 201)
         self.assertFalse(hasattr(self.encounter, "structured_report"))
+
+    def test_ops_register_searches_historical_documents_under_existing_permissions(self):
+        self.client.force_authenticate(self.clinician)
+        uploaded = self.client.post(
+            f"/api/reports/historical/encounter/{self.encounter.pk}/",
+            {"document": self.pdf(), "report_date": "2026-08-01", "title": "Outside report"},
+            format="multipart",
+        )
+        self.assertEqual(uploaded.status_code, 201, uploaded.data)
+        document = HistoricalReportDocument.objects.get()
+        path = "/api/ops/clinical-reports/"
+        self.assertEqual(self.client.get(path).status_code, 403)
+
+        ops = get_user_model().objects.create_user("hist-ops")
+        ops.groups.add(Group.objects.get_or_create(name="sentinel_ops")[0])
+        UserSecurityProfile.objects.create(user=ops, is_internal_sentinel_staff=True)
+        self.client.force_authenticate(ops)
+        result = self.client.get(path, {"status": "historical", "search": document.historical_report_id})
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(len(result.data), 1)
+        row = result.data[0]
+        self.assertEqual((row["kind"], row["id"], row["status"]), ("historical", document.pk, "historical"))
+        self.assertEqual(row["report_date"], document.report_date)
+        content = self.client.get(row["document_url"])
+        self.assertEqual(content.status_code, 200)
+        self.assertEqual(b"".join(content.streaming_content), b"%PDF-1.4\n%%EOF")
+        self.assertEqual(self.client.get(path, {"status": "awaiting_ops"}).data, [])
+        self.assertEqual(self.client.get(path, {"status": "all", "search": "no matches"}).data, [])
