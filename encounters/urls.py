@@ -15,10 +15,12 @@ from .views import (
     EncounterServicePackageCorrectionView,
     EncounterAssessmentLocationCorrectionView,
     EncounterWorkingNoteView,
+    EncounterWorklistView,
 )
 
 urlpatterns = [
     path("", ScreeningEncounterListCreateView.as_view(), name="encounter-list-create"),
+    path("worklist/", EncounterWorklistView.as_view(), name="encounter-worklist"),
     path("<int:pk>/", ScreeningEncounterDetailView.as_view(), name="encounter-detail"),
     path("<int:pk>/working-note/", EncounterWorkingNoteView.as_view(), name="encounter-working-note"),
     path(

@@ -86,6 +86,26 @@ class ClinicalIntakeAccessTests(TestCase):
             f"/api/encounters/{self.encounter.pk}/", payload, format="json"
         )
 
+    def test_worklist_paginates_after_filtering_and_preserves_branch_scope(self):
+        clinician = self.user("worklist-author", {"optometrist"}, self.clinic, self.branch)
+        for suffix, branch in (("2", self.branch), ("outside", self.other_branch)):
+            ScreeningEncounter.objects.create(
+                encounter_id=f"ENC-INTAKE-{suffix}", patient=self.patient,
+                encounter_date=self.encounter.encounter_date, service_branch=branch,
+            )
+        self.client.force_authenticate(clinician)
+        params = {"search": "Synthetic Intake", "page_size": 1, "report_status": "not_started"}
+        first = self.client.get("/api/encounters/worklist/", params)
+        second = self.client.get("/api/encounters/worklist/", {**params, "page": 2})
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(second.status_code, 200, second.data)
+        self.assertEqual(first.data["count"], 2)
+        self.assertEqual(first.data["results"][0]["encounter_id"], "ENC-INTAKE-2")
+        self.assertEqual(second.data["results"][0]["encounter_id"], self.encounter.encounter_id)
+        self.assertIsNone(second.data["next"])
+        legacy = self.client.get("/api/encounters/")
+        self.assertIsInstance(legacy.data, list)
+
     def test_fresh_retrieval_returns_all_values_and_safe_blanks(self):
         optometrist = self.user("intake-retrieve", {"optometrist"}, self.clinic, self.branch)
         self.client.force_authenticate(optometrist)
@@ -830,6 +850,28 @@ class OcularDiagnosticWorkflowTests(TestCase):
             format="json",
         )
         self.assertEqual(response.status_code, 400)
+
+    def test_invalid_ocular_signing_rolls_back_draft_and_activity(self):
+        encounter = self.create_ocular_encounter("SIGN-ROLLBACK")
+        url = f"/api/encounters/{encounter.pk}/ocular-assessment/"
+        rejected = self.client.patch(
+            url, {"impression": "Synthetic impression", "mark_complete": True}, format="json"
+        )
+        self.assertEqual(rejected.status_code, 400, rejected.data)
+        encounter.ocular_assessment.refresh_from_db()
+        self.assertEqual(encounter.ocular_assessment.impression, "")
+        self.assertFalse(encounter.ocular_assessment.versions.exists())
+        activity = PatientTimelineEvent.objects.filter(
+            encounter_id=encounter.encounter_id, event_type="ocular_draft_saved"
+        )
+        self.assertFalse(activity.exists())
+        saved = self.client.patch(
+            url, {"impression": "Synthetic impression", "mark_complete": "false"}, format="json"
+        )
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual(saved.data["impression"], "Synthetic impression")
+        self.assertIsNone(saved.data["signed_at"])
+        self.assertEqual(activity.count(), 1)
 
     def test_ocular_pdf_is_clinic_branded_and_excludes_ai_output(self):
         self.clinic.report_footer_note = "Independent clinical eye report."

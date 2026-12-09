@@ -66,7 +66,7 @@ def build_clinical_summary(report):
         "Overall outcome: follow the clinician's recorded recommendation.",
     )
 
-    return "\n".join([left, right, outcome])
+    return "\n".join([right, left, outcome])
 
 
 def apply_generated_wording(report):

@@ -7,6 +7,7 @@ from datetime import timedelta
 
 from PIL import Image, UnidentifiedImageError
 from django.db import IntegrityError, transaction
+from audit.services import record_encounter_asset_removal
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -600,11 +601,15 @@ class ImageUploadDetailView(generics.RetrieveUpdateDestroyAPIView):
 
         return upload
 
+    @transaction.atomic
     def perform_destroy(self, instance):
         key = instance.private_object_key if instance.storage_kind == "private_clinical" else ""
+        record_encounter_asset_removal(
+            instance.encounter, asset_id=instance.pk, asset_kind="image_upload", actor=self.request.user,
+        )
         instance.delete()
         if key:
-            delete_private_object(key)
+            transaction.on_commit(lambda: delete_private_object(key), robust=True)
 
 
 class EncounterImageUploadListView(generics.ListAPIView):

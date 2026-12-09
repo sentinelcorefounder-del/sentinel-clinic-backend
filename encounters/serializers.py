@@ -1,5 +1,7 @@
 from rest_framework import serializers
+from audit.services import record_encounter_draft_save
 from .laterality import eye_display_order
+from .measurements import age_at_assessment
 from .models import (
     EncounterWorkingNote,
     OcularAIReview,
@@ -91,6 +93,14 @@ class OcularAIReviewSerializer(serializers.ModelSerializer):
 
 class OcularDiagnosticAssessmentSerializer(serializers.ModelSerializer):
     completed_by_display = serializers.SerializerMethodField()
+
+    def update(self, instance, validated_data):
+        changed = any(getattr(instance, field) != value for field, value in validated_data.items())
+        draft = super().update(instance, validated_data)
+        request = self.context.get("request")
+        if changed and request and request.user.is_authenticated:
+            record_encounter_draft_save(draft, actor=request.user, kind="ocular")
+        return draft
 
     class Meta:
         model = OcularDiagnosticAssessment
@@ -217,6 +227,10 @@ class ScreeningEncounterSerializer(serializers.ModelSerializer):
             (encounter.worklist_report_at, encounter.worklist_report_actor),
         ]
         latest = getattr(encounter, "latest_working_notes", ())
+        candidates.extend(
+            (getattr(encounter, f"worklist_{name}_at", None), getattr(encounter, f"worklist_{name}_actor", None))
+            for name in ("image", "investigation", "diabetic_version", "targeted_version")
+        )
         if latest:
             note = latest[0]
             candidates.append((note.created_at, note.actor.get_full_name() or note.actor.get_username()))
@@ -281,13 +295,7 @@ class ScreeningEncounterSerializer(serializers.ModelSerializer):
         return master.sentinel_patient_id if master else None
 
     def get_age_at_assessment(self, encounter):
-        birth = encounter.patient.date_of_birth
-        assessment = encounter.encounter_date
-        if birth > assessment:
-            return None
-        return assessment.year - birth.year - (
-            (assessment.month, assessment.day) < (birth.month, birth.day)
-        )
+        return age_at_assessment(encounter.patient.date_of_birth, encounter.encounter_date)
 
     assessment_location_type = serializers.ChoiceField(
         choices=[("clinic", "Clinic"), ("hospital", "Hospital"), ("mobile", "Mobile / client site")],

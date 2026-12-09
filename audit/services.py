@@ -20,6 +20,38 @@ def actor_and_organization(actor=None, organization=None):
     return actor, organization
 
 
+def record_encounter_asset_removal(encounter, *, asset_id, asset_kind, actor):
+    return record_patient_event(
+        patient=encounter.patient,
+        encounter_id=encounter.encounter_id,
+        event_key=f"encounter:{encounter.pk}:{asset_kind}:{asset_id}:removed",
+        category="encounter",
+        event_type="clinical_asset_removed",
+        title="Clinical attachment removed",
+        source_type=asset_kind,
+        source_id=asset_id,
+        actor=actor,
+        visibility="clinic_ops",
+    )
+
+
+def record_encounter_draft_save(draft, *, actor, kind):
+    encounter = draft.encounter
+    return record_patient_event(
+        patient=encounter.patient,
+        encounter_id=encounter.encounter_id,
+        event_key=f"encounter:{encounter.pk}:{kind}:{draft.pk}:{draft.updated_at.isoformat()}",
+        category="encounter",
+        event_type=f"{kind}_draft_saved",
+        title="Clinical report draft saved",
+        source_type=kind,
+        source_id=draft.pk,
+        actor=actor,
+        visibility="clinic_ops",
+        occurred_at=draft.updated_at,
+    )
+
+
 def record_patient_event(
     *,
     patient,

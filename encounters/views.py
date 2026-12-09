@@ -5,19 +5,22 @@ import json
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import OuterRef, Prefetch, Q, Subquery
+from django.db.models import Case, OuterRef, Prefetch, Q, Subquery, Value, When
+from django.db.models.functions import Coalesce, Concat, Greatest
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.pagination import PageNumberPagination
+from rest_framework import serializers
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 import uuid
 
-from audit.services import record_patient_event
+from audit.services import record_encounter_asset_removal, record_patient_event
 from audit.models import PatientTimelineEvent
 from common.tenant import get_user_organization
 from organizations.models import OrganizationProfile
@@ -29,8 +32,12 @@ from referrals.models import HospitalReferral
 from users.clinical_authority import exact_clinical_authority
 from reports.eye_health import professional_snapshot
 from reports.permissions import has_internal_ops_authority
-from reports.models import PatientReportDelivery, ReportStatusEvent
+from reports.models import (
+    EyeHealthScreeningReport, EyeHealthScreeningReportVersion, PatientReportDelivery,
+    ReportStatusEvent, StructuredReport, StructuredReportVersion,
+)
 from users.models import UserOrganization
+from uploads.models import ImageUpload
 from finance.models import (
     OrganizationWallet,
     PartnerContract,
@@ -245,6 +252,7 @@ class ScreeningEncounterListCreateView(generics.ListCreateAPIView):
                 "screening_encounter_created", "clinical_intake_updated", "encounter_measurements_updated",
                 "service_package_corrected", "assessment_location_corrected",
                 "ocular_report_signed", "ocular_assessment_amended_after_ai_review",
+                "clinical_asset_removed", "ocular_draft_saved", "eye_health_draft_saved",
             ),
         ).order_by("-occurred_at", "-pk")
         report_events = ReportStatusEvent.objects.filter(
@@ -259,6 +267,18 @@ class ScreeningEncounterListCreateView(generics.ListCreateAPIView):
             worklist_report_at=Subquery(report_events.values("created_at")[:1]),
             worklist_report_actor=Subquery(report_events.values("actor__username")[:1]),
         )
+        activity_sources = {
+            "image": (ImageUpload.objects.filter(encounter_id=OuterRef("pk")), "uploaded_at", "confirmed_by"),
+            "investigation": (OcularInvestigation.objects.filter(encounter_id=OuterRef("pk")), "uploaded_at", "uploaded_by"),
+            "diabetic_version": (StructuredReportVersion.objects.filter(report__encounter_id=OuterRef("pk")), "created_at", "editor"),
+            "targeted_version": (EyeHealthScreeningReportVersion.objects.filter(report__encounter_id=OuterRef("pk")), "created_at", "editor"),
+        }
+        for name, (records, timestamp, actor) in activity_sources.items():
+            latest = records.order_by(f"-{timestamp}", "-pk")
+            queryset = queryset.annotate(**{
+                f"worklist_{name}_at": Subquery(latest.values(timestamp)[:1]),
+                f"worklist_{name}_actor": Subquery(latest.values(f"{actor}__username")[:1]),
+            })
         branch_ids = accessible_branch_ids(self.request.user, org)
         if branch_ids is not None:
             queryset = queryset.filter(service_branch_id__in=branch_ids)
@@ -275,8 +295,9 @@ class ScreeningEncounterListCreateView(generics.ListCreateAPIView):
         encounter_date = self.request.query_params.get("date")
 
         if search:
-            queryset = queryset.filter(
+            queryset = queryset.alias(patient_full_name=Concat("patient__first_name", Value(" "), "patient__last_name")).filter(
                 Q(encounter_id__icontains=search)
+                | Q(patient_full_name__icontains=search)
                 | Q(patient__patient_id__icontains=search)
                 | Q(patient__master_patient__sentinel_patient_id__icontains=search)
                 | Q(patient__first_name__icontains=search)
@@ -555,6 +576,150 @@ class ScreeningEncounterListCreateView(generics.ListCreateAPIView):
             },
             occurred_at=encounter.created_at,
         )
+
+
+class EncounterWorklistPagination(PageNumberPagination):
+    page_size = 25
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
+class EncounterWorklistView(ScreeningEncounterListCreateView):
+    http_method_names = ["get", "head", "options"]
+    pagination_class = EncounterWorklistPagination
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        branches = super().get_queryset().filter(service_branch__isnull=False).order_by(
+            "service_branch__name", "service_branch_id"
+        ).values("service_branch_id", "service_branch__name").distinct()
+        response.data["filters"] = {
+            "status": sorted({
+                *(key for key, _ in StructuredReport.REPORT_STATUS_CHOICES),
+                *(key for key, _ in OcularDiagnosticAssessment.REPORT_STATUS_CHOICES),
+                "awaiting_ops", "finalized", "correction_in_progress", "no_separate_report", "not_started",
+            }),
+            "outcome": sorted({
+                *(key for key, _ in StructuredReport.URGENCY_OUTCOME_CHOICES),
+                *(key for key, _ in OcularDiagnosticAssessment.MANAGEMENT_CHOICES),
+                *EyeHealthScreeningReport.Outcome.values,
+            }),
+            "delivery": [key for key, _ in PatientReportDelivery.STATUS_CHOICES] + [
+                "recorded_sent", "no_delivery_record",
+            ],
+            "branches": [
+                {"id": branch["service_branch_id"], "name": branch["service_branch__name"]}
+                for branch in branches
+            ],
+        }
+        return response
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        params = self.request.query_params
+        date_field = serializers.DateField()
+        for parameter, lookup in (("from_date", "gte"), ("to_date", "lte")):
+            if params.get(parameter):
+                try:
+                    date = date_field.run_validation(params[parameter])
+                except serializers.ValidationError as exc:
+                    raise serializers.ValidationError({parameter: exc.detail}) from exc
+                queryset = queryset.filter(**{f"encounter_date__{lookup}": date})
+
+        for parameter, field in (
+            ("source", "source_type"), ("programme", "programme"), ("diabetes_status", "diabetes_status"),
+        ):
+            if params.get(parameter):
+                queryset = queryset.filter(**{field: params[parameter]})
+        if params.get("branch"):
+            branch = serializers.IntegerField(min_value=1).run_validation(params["branch"])
+            queryset = queryset.filter(service_branch_id=branch)
+        if params.get("report_status"):
+            value = params["report_status"]
+            package = ScreeningEncounter.ServicePackage
+            diabetic = Q(service_package__in=[package.DIABETIC_RETINAL, package.COMBINED]) | Q(
+                service_package__in=[""], programme__in=["diabetic_screening", "combined_assessment"]
+            ) | Q(service_package__isnull=True, programme__in=["diabetic_screening", "combined_assessment"])
+            ocular = Q(service_package=package.COMPREHENSIVE_OCULAR) | (
+                (Q(service_package="") | Q(service_package__isnull=True)) & Q(programme="ocular_diagnostics")
+            )
+            targeted = Q(service_package__in=[package.EYE_HEALTH_SCREENING, package.COMBINED]) | Q(
+                programme="eye_health_screening"
+            ) | ((Q(service_package="") | Q(service_package__isnull=True)) & Q(programme="combined_assessment"))
+            targeted_review = Q(eye_health_report__review_status__in=["awaiting_ops", "returned_to_clinic"])
+            targeted_correction = Q(eye_health_report__status="draft", eye_health_report__correction_source_version__isnull=False)
+            if value == "not_started":
+                queryset = queryset.filter(
+                    (diabetic & Q(structured_report__isnull=True, eye_health_report__isnull=True))
+                    | (targeted & Q(eye_health_report__isnull=True))
+                    | (ocular & Q(ocular_assessment__isnull=True))
+                )
+            elif value == "no_separate_report":
+                queryset = queryset.filter(diabetic, structured_report__isnull=True, eye_health_report__isnull=False)
+            else:
+                if value in {"awaiting_ops", "returned_to_clinic"}:
+                    targeted_status = Q(eye_health_report__review_status=value)
+                elif value == "correction_in_progress":
+                    targeted_status = targeted_correction & ~targeted_review
+                else:
+                    targeted_status = Q(eye_health_report__status=value) & ~targeted_review & ~targeted_correction
+                queryset = queryset.filter(
+                    (diabetic & Q(structured_report__report_status=value))
+                    | (ocular & Q(ocular_assessment__report_status=value))
+                    | (targeted & targeted_status)
+                )
+        if params.get("outcome"):
+            value = params["outcome"]
+            queryset = queryset.filter(
+                Q(structured_report__urgency_outcome=value) | Q(eye_health_report__outcome=value)
+                | Q(ocular_assessment__management_outcome=value, ocular_assessment__completed_at__isnull=False)
+            )
+        if params.get("delivery"):
+            value = params["delivery"]
+            if value == "recorded_sent":
+                queryset = queryset.filter(worklist_delivery_status__isnull=True, structured_report__patient_delivered_at__isnull=False)
+            elif value == "no_delivery_record":
+                queryset = queryset.filter(
+                    worklist_delivery_status__isnull=True, structured_report__isnull=False,
+                    structured_report__patient_delivered_at__isnull=True,
+                )
+            else:
+                queryset = queryset.filter(worklist_delivery_status=value)
+
+        ordering = ["-encounter_date", "-pk"]
+        if params.get("ordering") == "urgent":
+            urgent = (
+                Q(structured_report__urgency_outcome="urgent_referral")
+                | Q(eye_health_report__outcome="urgent_ophthalmology")
+                | Q(
+                    ocular_assessment__completed_at__isnull=False,
+                    ocular_assessment__management_outcome__in=["refer_urgent", "refer_emergency"],
+                )
+            )
+            queryset = queryset.alias(worklist_urgency_rank=Case(
+                When(urgent, then=Value(0)), default=Value(1),
+            ))
+            ordering.insert(0, "worklist_urgency_rank")
+        elif params.get("ordering") == "unfinished":
+            queryset = queryset.alias(worklist_finished_rank=Case(
+                When(screening_status__in=["completed", "cancelled"], then=Value(1)), default=Value(0),
+            ))
+            ordering = ["worklist_finished_rank", "encounter_date", "pk"]
+        elif params.get("ordering") in {"activity_newest", "activity_oldest"}:
+            timestamps = [
+                "created_at", Coalesce("worklist_intake_at", "created_at"),
+                Coalesce("worklist_report_at", "created_at"),
+                *(Coalesce(f"worklist_{name}_at", "created_at") for name in (
+                    "image", "investigation", "diabetic_version", "targeted_version",
+                )),
+            ]
+            if exact_clinical_authority(self.request.user):
+                notes = EncounterWorkingNote.objects.filter(encounter_id=OuterRef("pk"))
+                timestamps.append(Coalesce(Subquery(notes.values("created_at")[:1]), "created_at"))
+            queryset = queryset.annotate(worklist_activity_at=Greatest(*timestamps))
+            activity_order = "worklist_activity_at"
+            ordering.insert(0, f"-{activity_order}" if params["ordering"] == "activity_newest" else activity_order)
+        return queryset.order_by(*ordering)
 
 
 class ScreeningEncounterDetailView(
@@ -869,13 +1034,23 @@ class OcularDiagnosticAssessmentDetailView(
     serializer_class = OcularDiagnosticAssessmentSerializer
     lookup_field = "encounter_id"
 
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        try:
+            return super().update(request, *args, **kwargs)
+        except ValidationError as exc:
+            raise serializers.ValidationError(exc.messages) from exc
+
     def get_queryset(self):
         org = get_user_clinic(self.request.user)
         if not org or org.organization_type != "clinic":
             return OcularDiagnosticAssessment.objects.none()
-        return OcularDiagnosticAssessment.objects.select_related(
+        queryset = OcularDiagnosticAssessment.objects.select_related(
             "encounter", "encounter__patient", "completed_by"
         ).filter(encounter__patient__assigned_clinic=org)
+        if self.request.method in {"PATCH", "PUT"}:
+            queryset = queryset.select_for_update(of=("self",))
+        return queryset
 
     def perform_update(self, serializer):
         assessment = serializer.instance
@@ -899,7 +1074,7 @@ class OcularDiagnosticAssessmentDetailView(
         if assessment.report_status in {"awaiting_ops", "ops_approved", "issued"}:
             raise PermissionDenied("This ocular report is locked while awaiting review or after issue.")
 
-        complete = bool(self.request.data.get("mark_complete", False))
+        complete = serializers.BooleanField().run_validation(self.request.data.get("mark_complete", False))
         had_ai_review = encounter.ocular_ai_reviews.exists()
         previous_impression = assessment.impression
         previous_management = assessment.management_plan
@@ -1193,6 +1368,7 @@ class OcularInvestigationDetailView(generics.RetrieveDestroyAPIView):
             encounter__patient__assigned_clinic=org,
         )
 
+    @transaction.atomic
     def perform_destroy(self, instance):
         if instance.encounter.ocular_ai_reviews.exists():
             raise PermissionDenied(
@@ -1200,10 +1376,13 @@ class OcularInvestigationDetailView(generics.RetrieveDestroyAPIView):
                 "and cannot be deleted."
             )
         key = instance.private_object_key if instance.storage_kind == "private_clinical" else ""
+        record_encounter_asset_removal(
+            instance.encounter, asset_id=instance.pk, asset_kind="ocular_investigation", actor=self.request.user,
+        )
         instance.delete()
         if key:
             from uploads.private_uploads import delete_private_object
-            delete_private_object(key)
+            transaction.on_commit(lambda: delete_private_object(key), robust=True)
 
 
 class OcularInvestigationContentView(APIView):

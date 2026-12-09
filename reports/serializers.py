@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from audit.services import record_encounter_draft_save
 from .models import (
     PatientReportDelivery,
     ReportStatusEvent,
@@ -22,6 +23,18 @@ class EyeHealthScreeningReportVersionSerializer(serializers.ModelSerializer):
 
 
 class EyeHealthScreeningReportSerializer(serializers.ModelSerializer):
+    def update(self, instance, validated_data):
+        preview_fields = {"preview_checksum", "previewed_at", "lock_version"}
+        changed = any(
+            getattr(instance, field) != value
+            for field, value in validated_data.items() if field not in preview_fields
+        )
+        draft = super().update(instance, validated_data)
+        request = self.context.get("request")
+        if changed and request and request.user.is_authenticated:
+            record_encounter_draft_save(draft, actor=request.user, kind="eye_health")
+        return draft
+
     finalized_version_detail = EyeHealthScreeningReportVersionSerializer(
         source="finalized_version", read_only=True
     )
