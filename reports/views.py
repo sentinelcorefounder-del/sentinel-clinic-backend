@@ -38,6 +38,8 @@ from .clinical_integrity import (
     expected_version,
     latest_version, issued_structured_pdf,
     require_responsible_clinician,
+    require_structured_preview,
+    structured_preview_evidence,
     sync_responsibility_to_verified_profile,
 )
 from .clinical_wording import apply_generated_wording
@@ -728,6 +730,7 @@ def submit_report_to_ops(request, pk):
         if is_resubmission and not resubmission_note:
             return Response({"detail": "A resubmission note is required."}, status=status.HTTP_400_BAD_REQUEST)
         StructuredReportRulesMixin()._validate_report_can_be_submitted_to_ops(report)
+        require_structured_preview(request, report)
         version = latest_version(report)
         if not version:
             version, _ = create_version_if_changed(
@@ -826,6 +829,7 @@ def clinic_issue_report(request, pk):
             signer_role = signer_profile["professional_role"]
             signer_registration_number = signer_profile["registration_number"]
             StructuredReportRulesMixin()._validate_report_can_be_clinic_issued(report)
+            require_structured_preview(request, report)
             issued_version = latest_version(report)
             if not issued_version:
                 issued_version, _ = create_version_if_changed(
@@ -929,6 +933,11 @@ class StructuredReportPDFView(APIView):
             raise Http404("Report not found.")
 
         user = request.user
+        attest_preview = request.query_params.get("preview") == "1"
+        if attest_preview:
+            require_responsible_clinician(user, report, lock=False)
+            if report.report_status not in {"draft", "under_review", "returned_to_clinic", "ops_rejected"}:
+                return Response({"detail": "Only editable reports can be previewed for signing."}, status=409)
         if not user.is_superuser:
             user_groups = set(user.groups.values_list("name", flat=True))
             if "ops_admin" not in user_groups:
@@ -1005,7 +1014,7 @@ class StructuredReportPDFView(APIView):
             clean_ready and issued_version and issued_version.legacy_pdf_unbound
             and not issued_version.pdf_object_key and report_format != "patient"
         )
-        if clean_ready and not legacy_render:
+        if clean_ready and not legacy_render and not attest_preview:
             if not issued_version or not issued_version.pdf_object_key:
                 return Response({"detail": "No signed report artifact is available."}, status=409)
             try:
@@ -1025,13 +1034,17 @@ class StructuredReportPDFView(APIView):
             report=report,
             request=request,
             report_format=report_format,
-            force_draft=not clean_ready,
+            force_draft=attest_preview or not clean_ready,
         ).build()
+        if attest_preview:
+            request.session[f"structured_preview:{report.pk}"] = structured_preview_evidence(report, user)
 
         response = HttpResponse(pdf_bytes, content_type="application/pdf")
         response["Content-Disposition"] = (
             f'inline; filename="{report.report_id}-{report_format}.pdf"'
         )
+        if attest_preview:
+            response["Cache-Control"] = "private, no-store"
         return response
 
 

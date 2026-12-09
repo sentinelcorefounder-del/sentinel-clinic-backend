@@ -125,9 +125,12 @@ def accept_responsibility(*, user, report, clinician_name, professional_role, re
     return responsibility, authority, responsibility_changed
 
 
-def require_responsible_clinician(user, report):
+def require_responsible_clinician(user, report, *, lock=True):
     authority, clinic, branch = clinical_authority(user, report)
-    responsibility = ReportClinicalResponsibility.objects.select_for_update().filter(report=report).first()
+    responsibilities = ReportClinicalResponsibility.objects.filter(report=report)
+    if lock:
+        responsibilities = responsibilities.select_for_update()
+    responsibility = responsibilities.first()
     if not responsibility or responsibility.current_clinician_id != user.pk:
         raise PermissionDenied("Explicit clinical responsibility acceptance is required.")
     if responsibility.clinic_id != clinic.pk or responsibility.branch_id != branch.pk:
@@ -202,6 +205,18 @@ def clinical_snapshot(report):
 def snapshot_checksum(snapshot):
     encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def structured_preview_evidence(report, user):
+    return [
+        user.pk, report.lock_version, report.encounter.updated_at.isoformat(),
+        report.patient.updated_at.isoformat(), snapshot_checksum(clinical_snapshot(report)),
+    ]
+
+
+def require_structured_preview(request, report):
+    if request.session.get(f"structured_preview:{report.pk}") != structured_preview_evidence(report, request.user):
+        raise ValidationError({"detail": "Save and preview the current diabetic report before signing."})
 
 
 def latest_version(report):

@@ -242,6 +242,16 @@ class RetinalReportClinicalIntegrityTests(TestCase):
         created = self.create_api()
         report = StructuredReport.objects.get(pk=created.data["id"])
         self.client.force_authenticate(self.optometrist)
+        sign_url = f"/api/reports/{report.pk}/submit-to-ops/"
+        sign_data = {"expected_version": report.lock_version}
+        self.assertEqual(self.client.post(sign_url, sign_data, format="json").status_code, 400)
+        pdf_url = f"/api/reports/{report.pk}/pdf/"
+        preview = self.client.get(pdf_url, {"preview": "1"})
+        self.assertEqual(preview.status_code, 200, getattr(preview, "data", None))
+        report.encounter.right_unaided_va = "6/24"
+        report.encounter.save(update_fields=["right_unaided_va", "updated_at"])
+        self.assertEqual(self.client.post(sign_url, sign_data, format="json").status_code, 400)
+        self.assertEqual(self.client.get(pdf_url, {"preview": "1"}).status_code, 200)
         submitted = self.client.post(
             f"/api/reports/{report.pk}/submit-to-ops/",
             {"expected_version": report.lock_version}, format="json",

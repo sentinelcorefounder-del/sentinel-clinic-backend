@@ -185,6 +185,8 @@ class ReleaseControlTestCase(TestCase):
     def submit(self, report):
         report.refresh_from_db()
         self.client.force_authenticate(self.clinic_user)
+        preview = self.client.get(f"/api/reports/{report.id}/pdf/", {"preview": "1"})
+        self.assertEqual(preview.status_code, 200, getattr(preview, "data", None))
         return self.client.post(
             f"/api/reports/{report.id}/submit-to-ops/",
             {"expected_version": report.lock_version, "resubmission_note": "Corrected as requested"},
@@ -560,6 +562,11 @@ class ReleaseControlTestCase(TestCase):
         self.assertEqual(denied.status_code, 403)
         profile.workflow_mode = "clinic_managed"
         profile.save(update_fields=["workflow_mode", "can_issue_reports_directly", "updated_at"])
+        issue_url = f"/api/reports/{report.id}/clinic-issue/"
+        denied_without_preview = self.client.post(issue_url, {"expected_version": report.lock_version}, format="json")
+        self.assertEqual(denied_without_preview.status_code, 400, denied_without_preview.data)
+        preview = self.client.get(f"/api/reports/{report.id}/pdf/", {"preview": "1", "report_format": "patient"})
+        self.assertEqual(preview.status_code, 200, getattr(preview, "data", None))
         response = self.client.post(
             f"/api/reports/{report.id}/clinic-issue/",
             {
