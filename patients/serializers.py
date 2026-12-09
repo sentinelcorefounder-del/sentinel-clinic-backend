@@ -20,6 +20,7 @@ class PatientSerializer(serializers.ModelSerializer):
         read_only=True,
     )
     is_diabetic = serializers.SerializerMethodField()
+    recorded_diabetic = serializers.BooleanField(read_only=True)
     next_diabetic_recall_due_date = serializers.SerializerMethodField()
     diabetic_recall_status = serializers.SerializerMethodField()
     master_patient_id = serializers.IntegerField(
@@ -37,7 +38,7 @@ class PatientSerializer(serializers.ModelSerializer):
             "referring_hospital_id", "referring_hospital_name",
             "referral_id_display", "referring_hospitals",
             "sentinel_patient_id", "master_patient_id",
-            "is_diabetic", "next_diabetic_recall_due_date", "diabetic_recall_status",
+            "is_diabetic", "recorded_diabetic", "next_diabetic_recall_due_date", "diabetic_recall_status",
             "assigned_branch",
             "created_at", "updated_at",
         ]

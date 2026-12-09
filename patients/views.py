@@ -1,7 +1,7 @@
 import os
 
 from django.db import transaction
-from django.db.models import Prefetch, Q
+from django.db.models import Exists, OuterRef, Prefetch, Q
 from rest_framework import generics, status
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
@@ -9,6 +9,7 @@ from rest_framework.views import APIView
 
 from audit.services import record_patient_event
 from common.tenant import get_user_organization
+from encounters.models import ScreeningEncounter
 from organizations.models import Organization, OrganizationProfile
 from organizations.services.branches import accessible_branch_ids, get_user_default_branch
 from referrals.models import HospitalReferral
@@ -75,6 +76,12 @@ class PatientListCreateView(generics.ListCreateAPIView):
         branch_ids = accessible_branch_ids(user, org)
         if branch_ids is not None:
             queryset = queryset.filter(assigned_branch_id__in=branch_ids)
+        documented_encounters = ScreeningEncounter.objects.filter(
+            patient_id=OuterRef("pk"), diabetes_status=ScreeningEncounter.DiabetesStatus.YES
+        )
+        if branch_ids is not None:
+            documented_encounters = documented_encounters.filter(service_branch_id__in=branch_ids)
+        queryset = queryset.annotate(recorded_diabetic=Exists(documented_encounters))
 
         search = (self.request.query_params.get("search") or "").strip()
         source = (self.request.query_params.get("source") or "all").strip()
@@ -123,7 +130,9 @@ class PatientListCreateView(generics.ListCreateAPIView):
                 hospital_referrals__source_hospital_id=hospital_id,
             )
 
-        if diabetic == "yes":
+        if diabetic == "recorded_yes":
+            queryset = queryset.filter(recorded_diabetic=True)
+        elif diabetic == "yes":
             queryset = queryset.filter(encounters__is_diabetic=True)
         elif diabetic == "no":
             queryset = queryset.exclude(encounters__is_diabetic=True)

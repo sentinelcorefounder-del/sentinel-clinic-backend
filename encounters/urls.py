@@ -14,11 +14,13 @@ from .views import (
     OcularAIReviewDecisionView,
     EncounterServicePackageCorrectionView,
     EncounterAssessmentLocationCorrectionView,
+    EncounterWorkingNoteView,
 )
 
 urlpatterns = [
     path("", ScreeningEncounterListCreateView.as_view(), name="encounter-list-create"),
     path("<int:pk>/", ScreeningEncounterDetailView.as_view(), name="encounter-detail"),
+    path("<int:pk>/working-note/", EncounterWorkingNoteView.as_view(), name="encounter-working-note"),
     path(
         "<int:pk>/assessment-location/",
         EncounterAssessmentLocationCorrectionView.as_view(),

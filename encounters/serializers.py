@@ -1,5 +1,7 @@
 from rest_framework import serializers
+from .laterality import eye_display_order
 from .models import (
+    EncounterWorkingNote,
     OcularAIReview,
     OcularDiagnosticAssessment,
     OcularInvestigation,
@@ -138,32 +140,155 @@ class OcularDiagnosticAssessmentSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({
                 "report_layout": "Text-only reports cannot include attachments."
             })
-        valid_fundus_ids = set(
+        fundus_eyes = dict(
             assessment.encounter.image_uploads.filter(
-                id__in=fundus_ids
-            ).values_list("id", flat=True)
+                id__in=fundus_ids, image_type="fundus"
+            ).values_list("id", "eye_laterality")
         )
-        if valid_fundus_ids != set(fundus_ids):
+        if set(fundus_eyes) != set(fundus_ids):
             raise serializers.ValidationError({
                 "selected_fundus_upload_ids": (
                     "Every selected fundus image must belong to this encounter."
                 )
             })
-        valid_investigation_ids = set(
+        if len(fundus_ids) != len(set(fundus_eyes.values())):
+            raise serializers.ValidationError({
+                "selected_fundus_upload_ids": "Select no more than one fundus image per eye.",
+            })
+        investigation_eyes = dict(
             assessment.encounter.ocular_investigations.filter(
                 id__in=investigation_ids
-            ).values_list("id", flat=True)
+            ).values_list("id", "laterality")
         )
-        if valid_investigation_ids != set(investigation_ids):
+        if set(investigation_eyes) != set(investigation_ids):
             raise serializers.ValidationError({
                 "selected_ocular_investigation_ids": (
                     "Every selected investigation must belong to this encounter."
                 )
             })
+        if len(investigation_ids) != len(investigation_eyes):
+            raise serializers.ValidationError({
+                "selected_ocular_investigation_ids": "Each investigation can be selected once.",
+            })
+        if fundus_ids or "selected_fundus_upload_ids" in attrs:
+            attrs["selected_fundus_upload_ids"] = sorted(
+                fundus_ids, key=lambda item_id: eye_display_order(fundus_eyes[item_id])
+            )
+        if investigation_ids or "selected_ocular_investigation_ids" in attrs:
+            attrs["selected_ocular_investigation_ids"] = sorted(
+                investigation_ids, key=lambda item_id: eye_display_order(investigation_eyes[item_id])
+            )
         return attrs
 
 
+class EncounterWorkingNoteSerializer(serializers.ModelSerializer):
+    body = serializers.CharField(allow_blank=True, max_length=4000)
+    previous_id = serializers.IntegerField(min_value=1, allow_null=True, write_only=True)
+    modified_by = serializers.SerializerMethodField()
+
+    def get_modified_by(self, note):
+        return note.actor.get_full_name() or note.actor.get_username()
+
+    class Meta:
+        model = EncounterWorkingNote
+        fields = ["id", "body", "previous_id", "modified_by", "created_at"]
+        read_only_fields = ["id", "created_at"]
+
+    def create(self, validated_data):
+        validated_data.pop("previous_id")
+        return super().create(validated_data)
+
+
 class ScreeningEncounterSerializer(serializers.ModelSerializer):
+    patient_name = serializers.SerializerMethodField()
+    sentinel_patient_id = serializers.SerializerMethodField()
+    age_at_assessment = serializers.SerializerMethodField()
+    working_note = serializers.SerializerMethodField()
+    can_edit_working_note = serializers.SerializerMethodField()
+    report_progress = serializers.SerializerMethodField()
+    clinical_activity = serializers.SerializerMethodField()
+
+    def get_clinical_activity(self, encounter):
+        if not hasattr(encounter, "worklist_intake_at"):
+            return None
+        candidates = [
+            (encounter.created_at, None),
+            (encounter.worklist_intake_at, encounter.worklist_intake_actor),
+            (encounter.worklist_report_at, encounter.worklist_report_actor),
+        ]
+        latest = getattr(encounter, "latest_working_notes", ())
+        if latest:
+            note = latest[0]
+            candidates.append((note.created_at, note.actor.get_full_name() or note.actor.get_username()))
+        date, actor = max(
+            ((time, actor) for time, actor in candidates if time),
+            key=lambda item: (item[0], bool(item[1])),
+        )
+        return {"modified_at": date.isoformat(), "modified_by": actor}
+
+    def get_report_progress(self, encounter):
+        if not hasattr(encounter, "worklist_delivery_status"):
+            return None
+
+        reports = {}
+        diabetic = getattr(encounter, "structured_report", None)
+        targeted = getattr(encounter, "eye_health_report", None)
+        ocular = getattr(encounter, "ocular_assessment", None)
+        if encounter.includes_diabetic_screening:
+            reports["diabetic"] = {
+                "status": diabetic.report_status if diabetic else (
+                    "no_separate_report" if targeted else "not_started"
+                ),
+                "outcome": diabetic.urgency_outcome if diabetic else "",
+                "delivery": (
+                    encounter.worklist_delivery_status or (
+                        "recorded_sent" if diabetic.patient_delivered_at else "no_delivery_record"
+                    )
+                ) if diabetic else "",
+            }
+        if encounter.includes_eye_health_screening or encounter.programme == "eye_health_screening":
+            status = targeted.status if targeted else "not_started"
+            if targeted and targeted.review_status in {"awaiting_ops", "returned_to_clinic"}:
+                status = targeted.review_status
+            elif targeted and targeted.status == "draft" and targeted.correction_source_version_id:
+                status = "correction_in_progress"
+            reports["targeted"] = {
+                "status": status, "outcome": targeted.outcome if targeted else "", "delivery": "",
+            }
+        if encounter.includes_ocular_diagnostics:
+            reports["ocular"] = {
+                "status": ocular.report_status if ocular else "not_started",
+                "outcome": ocular.management_outcome if ocular and ocular.completed_at else "",
+                "delivery": "",
+            }
+        return reports
+
+    def get_can_edit_working_note(self, encounter):
+        return hasattr(encounter, "latest_working_notes")
+
+    def get_working_note(self, encounter):
+        if not hasattr(encounter, "latest_working_notes"):
+            return None
+        latest = encounter.latest_working_notes
+        return EncounterWorkingNoteSerializer(latest[0]).data if latest else None
+
+    def get_patient_name(self, encounter):
+        patient = encounter.patient
+        return f"{patient.first_name} {patient.last_name}".strip()
+
+    def get_sentinel_patient_id(self, encounter):
+        master = encounter.patient.master_patient
+        return master.sentinel_patient_id if master else None
+
+    def get_age_at_assessment(self, encounter):
+        birth = encounter.patient.date_of_birth
+        assessment = encounter.encounter_date
+        if birth > assessment:
+            return None
+        return assessment.year - birth.year - (
+            (assessment.month, assessment.day) < (birth.month, birth.day)
+        )
+
     assessment_location_type = serializers.ChoiceField(
         choices=[("clinic", "Clinic"), ("hospital", "Hospital"), ("mobile", "Mobile / client site")],
         write_only=True, required=False,
@@ -185,6 +310,13 @@ class ScreeningEncounterSerializer(serializers.ModelSerializer):
             "id",
             "encounter_id",
             "patient",
+            "patient_name",
+            "sentinel_patient_id",
+            "age_at_assessment",
+            "working_note",
+            "can_edit_working_note",
+            "report_progress",
+            "clinical_activity",
             "encounter_date",
             "encounter_type",
             "programme",
@@ -223,6 +355,7 @@ class ScreeningEncounterSerializer(serializers.ModelSerializer):
 
             # technician/clinical intake
             "is_diabetic",
+            "diabetes_status",
             "diabetes_duration",
             "symptoms_notes",
             "clinical_notes",
@@ -261,6 +394,23 @@ class ScreeningEncounterSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         instance = getattr(self, "instance", None)
+
+        diabetes_status = attrs.get("diabetes_status")
+        if diabetes_status in {ScreeningEncounter.DiabetesStatus.YES, ScreeningEncounter.DiabetesStatus.NO}:
+            is_diabetic = diabetes_status == ScreeningEncounter.DiabetesStatus.YES
+            if "is_diabetic" in attrs and attrs["is_diabetic"] != is_diabetic:
+                raise serializers.ValidationError({"diabetes_status": "Diabetes fields disagree."})
+            attrs["is_diabetic"] = is_diabetic
+        elif diabetes_status == ScreeningEncounter.DiabetesStatus.UNKNOWN:
+            if "is_diabetic" in attrs:
+                raise serializers.ValidationError({"diabetes_status": "Send only the recorded status."})
+            if instance and instance.diabetes_status != ScreeningEncounter.DiabetesStatus.UNKNOWN:
+                attrs["is_diabetic"] = False
+        elif "is_diabetic" in attrs:
+            if attrs["is_diabetic"]:
+                attrs["diabetes_status"] = ScreeningEncounter.DiabetesStatus.YES
+            elif instance is None or instance.is_diabetic:
+                attrs["diabetes_status"] = ScreeningEncounter.DiabetesStatus.UNKNOWN
 
         if instance is not None:
             immutable_fields = {

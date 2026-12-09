@@ -1,7 +1,7 @@
 from django.conf import settings
 from django.core.validators import FileExtensionValidator
-from django.db import models
-from django.core.exceptions import ValidationError
+from django.db import models, transaction
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
 import uuid
 
 from organizations.models import Organization
@@ -128,6 +128,11 @@ class AssessmentServiceSession(models.Model):
 
 
 class ScreeningEncounter(models.Model):
+    class DiabetesStatus(models.TextChoices):
+        UNKNOWN = "unknown", "Not recorded"
+        YES = "yes", "Diabetes recorded"
+        NO = "no", "No diabetes recorded"
+
     class ServicePackage(models.TextChoices):
         DIABETIC_RETINAL = "diabetic_retinal_assessment", "Diabetic Retinal Assessment"
         EYE_HEALTH_SCREENING = "eye_health_screening", "Retinal and Glaucoma-Risk Assessment"
@@ -253,6 +258,9 @@ class ScreeningEncounter(models.Model):
     )
 
     is_diabetic = models.BooleanField(default=False, db_index=True)
+    diabetes_status = models.CharField(
+        max_length=7, choices=DiabetesStatus.choices, default=DiabetesStatus.UNKNOWN,
+    )
     diabetes_duration = models.CharField(max_length=50, blank=True)
     symptoms_notes = models.TextField(blank=True)
     clinical_notes = models.TextField(blank=True)
@@ -308,7 +316,16 @@ class ScreeningEncounter(models.Model):
             not self.service_package and self.programme == "ocular_diagnostics"
         )
 
+    @transaction.atomic
     def update_status_from_related_records(self):
+        # Finance can bind a session after a caller has loaded this encounter.
+        # Derive from the current row and uncached related reports before saving.
+        encounter = ScreeningEncounter.objects.select_for_update().get(pk=self.pk)
+        encounter._update_status_from_related_records()
+        self.screening_status = encounter.screening_status
+        self.updated_at = encounter.updated_at
+
+    def _update_status_from_related_records(self):
         if self.screening_status == "cancelled":
             return
 
@@ -322,16 +339,16 @@ class ScreeningEncounter(models.Model):
 
         try:
             eye_health_completed = self.eye_health_report.status == "finalized"
-        except Exception:
+        except ObjectDoesNotExist:
             eye_health_completed = False
 
         try:
             report = self.structured_report
             has_reports = True
             has_completed_report = report.report_status in {
-                "issued", "submitted_to_ops", "ops_approved"
+                "issued", "submitted_to_ops", "ops_approved", "clinic_issued"
             }
-        except Exception:
+        except ObjectDoesNotExist:
             has_reports = False
             has_completed_report = False
 
@@ -367,6 +384,19 @@ class ScreeningEncounter(models.Model):
         if self.screening_status != new_status:
             self.screening_status = new_status
             self.save(update_fields=["screening_status", "updated_at"])
+
+
+class EncounterWorkingNote(models.Model):
+    encounter = models.ForeignKey(
+        ScreeningEncounter, on_delete=models.CASCADE, related_name="working_notes"
+    )
+    body = models.TextField(blank=True)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-id"]
+        indexes = [models.Index(fields=["encounter", "-id"], name="enc_working_note_latest_idx")]
 
 
 class EncounterServicePackageEvent(models.Model):

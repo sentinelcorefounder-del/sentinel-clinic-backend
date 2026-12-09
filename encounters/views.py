@@ -5,7 +5,7 @@ import json
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import OuterRef, Prefetch, Q, Subquery
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -18,6 +18,7 @@ from rest_framework.views import APIView
 import uuid
 
 from audit.services import record_patient_event
+from audit.models import PatientTimelineEvent
 from common.tenant import get_user_organization
 from organizations.models import OrganizationProfile
 from organizations.services.branches import (
@@ -28,6 +29,7 @@ from referrals.models import HospitalReferral
 from users.clinical_authority import exact_clinical_authority
 from reports.eye_health import professional_snapshot
 from reports.permissions import has_internal_ops_authority
+from reports.models import PatientReportDelivery, ReportStatusEvent
 from users.models import UserOrganization
 from finance.models import (
     OrganizationWallet,
@@ -43,6 +45,7 @@ from .models import (
     OcularDiagnosticAssessmentVersion,
     OcularInvestigation,
     EncounterServicePackageEvent,
+    EncounterWorkingNote,
     ScreeningEncounter,
 )
 from .ocular_ai_service import run_ocular_ai_review
@@ -52,15 +55,25 @@ from .serializers import (
     OcularDiagnosticAssessmentSerializer,
     OcularInvestigationSerializer,
     ScreeningEncounterSerializer,
+    EncounterWorkingNoteSerializer,
 )
 
 
 CLOSED_REFERRAL_STATUSES = {"completed", "cancelled"}
 CLINICAL_INTAKE_FIELDS = frozenset({
     "is_diabetic",
+    "diabetes_status",
     "diabetes_duration",
     "symptoms_notes",
     "clinical_notes",
+})
+MEASUREMENT_FIELDS = frozenset({
+    "left_unaided_va", "right_unaided_va", "left_corrected_pinhole_va",
+    "right_corrected_pinhole_va", "left_va_method", "right_va_method",
+    "visual_acuity_left", "visual_acuity_right",
+    "iop_before_dilation_left", "iop_before_dilation_right",
+    "iop_after_dilation_left", "iop_after_dilation_right",
+    "dilation_drops_used", "dilation_notes",
 })
 
 
@@ -214,13 +227,48 @@ class ScreeningEncounterListCreateView(generics.ListCreateAPIView):
 
         queryset = ScreeningEncounter.objects.select_related(
             "patient",
+            "patient__master_patient",
             "patient__assigned_clinic",
             "hospital_referral",
             "hospital_referral__source_hospital",
+            "structured_report",
+            "eye_health_report",
+            "ocular_assessment",
         ).filter(patient__assigned_clinic=org)
+        deliveries = PatientReportDelivery.objects.filter(
+            report__encounter_id=OuterRef("pk")
+        ).order_by("-created_at", "-pk")
+        intake_events = PatientTimelineEvent.objects.filter(
+            patient_id=OuterRef("patient_id"),
+            encounter_id=OuterRef("encounter_id"),
+            event_type__in=(
+                "screening_encounter_created", "clinical_intake_updated", "encounter_measurements_updated",
+                "service_package_corrected", "assessment_location_corrected",
+                "ocular_report_signed", "ocular_assessment_amended_after_ai_review",
+            ),
+        ).order_by("-occurred_at", "-pk")
+        report_events = ReportStatusEvent.objects.filter(
+            report__encounter_id=OuterRef("pk"),
+        ).exclude(event_type__in=(
+            "queued_for_distribution", "released_to_hospital", "hospital_viewed", "hospital_downloaded",
+        )).order_by("-created_at", "-pk")
+        queryset = queryset.annotate(
+            worklist_delivery_status=Subquery(deliveries.values("status")[:1]),
+            worklist_intake_at=Subquery(intake_events.values("occurred_at")[:1]),
+            worklist_intake_actor=Subquery(intake_events.values("actor__username")[:1]),
+            worklist_report_at=Subquery(report_events.values("created_at")[:1]),
+            worklist_report_actor=Subquery(report_events.values("actor__username")[:1]),
+        )
         branch_ids = accessible_branch_ids(self.request.user, org)
         if branch_ids is not None:
             queryset = queryset.filter(service_branch_id__in=branch_ids)
+
+        if exact_clinical_authority(self.request.user):
+            queryset = queryset.prefetch_related(Prefetch(
+                "working_notes",
+                queryset=EncounterWorkingNote.objects.select_related("actor")[:1],
+                to_attr="latest_working_notes",
+            ))
 
         search = self.request.query_params.get("search")
         status_value = self.request.query_params.get("status")
@@ -230,6 +278,7 @@ class ScreeningEncounterListCreateView(generics.ListCreateAPIView):
             queryset = queryset.filter(
                 Q(encounter_id__icontains=search)
                 | Q(patient__patient_id__icontains=search)
+                | Q(patient__master_patient__sentinel_patient_id__icontains=search)
                 | Q(patient__first_name__icontains=search)
                 | Q(patient__last_name__icontains=search)
                 | Q(hospital_referral__referral_id__icontains=search)
@@ -520,6 +569,7 @@ class ScreeningEncounterDetailView(
 
         queryset = ScreeningEncounter.objects.select_related(
             "patient",
+            "patient__master_patient",
             "patient__assigned_clinic",
             "hospital_referral",
             "hospital_referral__source_hospital",
@@ -567,7 +617,28 @@ class ScreeningEncounterDetailView(
                     "You do not have access to the encounter branch."
                 )
 
+        changed_measurements = sorted(
+            field for field in MEASUREMENT_FIELDS
+            if field in serializer.validated_data
+            and serializer.validated_data[field] != getattr(serializer.instance, field)
+        )
         encounter = serializer.save()
+        if changed_measurements:
+            record_patient_event(
+                patient=encounter.patient,
+                event_key=f"encounter:{encounter.pk}:measurements:{encounter.updated_at.isoformat()}",
+                category="encounter",
+                event_type="encounter_measurements_updated",
+                title="Encounter measurements updated",
+                source_type="encounter",
+                source_id=encounter.pk,
+                encounter_id=encounter.encounter_id,
+                actor=self.request.user,
+                organization=org,
+                visibility="clinic_ops",
+                metadata={"changed_fields": changed_measurements},
+                occurred_at=encounter.updated_at,
+            )
         if changed_intake_fields:
             record_patient_event(
                 patient=encounter.patient,
@@ -585,6 +656,30 @@ class ScreeningEncounterDetailView(
                 metadata={"changed_fields": changed_intake_fields},
                 occurred_at=encounter.updated_at,
             )
+
+
+class EncounterWorkingNoteView(ScreeningEncounterDetailView):
+    http_method_names = ["post", "options"]
+
+    @transaction.atomic
+    def post(self, request, pk):
+        encounter = get_object_or_404(self.get_queryset().select_for_update(of=("self",)), pk=pk)
+        if not exact_clinical_authority(request.user):
+            raise PermissionDenied("Clinical authority is required to edit working notes.")
+
+        serializer = EncounterWorkingNoteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        previous = encounter.working_notes.select_related("actor").first()
+        body = serializer.validated_data["body"]
+        if previous and previous.body == body:
+            return Response(EncounterWorkingNoteSerializer(previous).data)
+        if serializer.validated_data["previous_id"] != (previous.pk if previous else None):
+            return Response(
+                {"detail": "The working note changed. Reload before editing it."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        note = serializer.save(encounter=encounter, actor=request.user)
+        return Response(EncounterWorkingNoteSerializer(note).data, status=status.HTTP_201_CREATED)
 
 
 class EncounterServicePackageCorrectionView(APIView):

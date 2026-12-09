@@ -1,4 +1,4 @@
-from django.db import models
+from django.db import models, transaction
 import uuid
 from django.core.exceptions import ValidationError
 from django.core.validators import FileExtensionValidator, MinValueValidator, MaxValueValidator
@@ -245,12 +245,9 @@ class StructuredReport(models.Model):
         if self.report_status == "draft":
             self.report_status = "under_review"
 
-        super().save(*args, **kwargs)
-
-        try:
+        with transaction.atomic():
+            super().save(*args, **kwargs)
             self.encounter.update_status_from_related_records()
-        except Exception as exc:
-            print("StructuredReport encounter status update failed:", exc)
 
         try:
             from uploads.dataset_pipeline import sync_dataset_from_report

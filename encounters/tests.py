@@ -3,6 +3,7 @@ from decimal import Decimal
 import tempfile
 
 from django.contrib.auth.models import Group, User
+from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -10,7 +11,7 @@ from rest_framework.test import APIClient
 from unittest.mock import patch
 
 from organizations.models import Organization, OrganizationBranch, OrganizationProfile
-from patients.models import Patient
+from patients.models import MasterPatient, Patient
 from users.models import UserBranchAccess, UserOrganization
 from finance.models import (
     OrganizationWallet,
@@ -18,12 +19,13 @@ from finance.models import (
     PricingRule,
     WalletLedgerEntry,
 )
-from finance.services import top_up_wallet
+from finance.services import attach_encounter_to_service_session, top_up_wallet
 from consents.models import ConsentRecord
 from audit.models import PatientTimelineEvent
 from reports.models import StructuredReport, StructuredReportVersion, EyeHealthScreeningReport, EyeHealthScreeningReportVersion
 
 from .models import (
+    AssessmentServiceSession,
     OcularAIReview,
     OcularDiagnosticAssessment,
     OcularInvestigation,
@@ -102,6 +104,51 @@ class ClinicalIntakeAccessTests(TestCase):
             ["", "", ""],
         )
 
+    def test_working_notes_are_scoped_versioned_and_returned_on_reload(self):
+        clinician = self.user("note-author", {"optometrist"}, self.clinic, self.branch)
+        outsider = self.user("note-outside", {"optometrist"}, self.clinic, self.other_branch)
+        admin = self.user("note-admin", {"clinic_admin"}, self.clinic, self.branch)
+        self.patient.master_patient = MasterPatient.objects.create(
+            sentinel_patient_id="SENTINEL-SYNTHETIC-NOTES",
+            first_name=self.patient.first_name, last_name=self.patient.last_name,
+            date_of_birth=self.patient.date_of_birth,
+        )
+        self.patient.save(update_fields=["master_patient"])
+        url = f"/api/encounters/{self.encounter.pk}/working-note/"
+        initial = {"body": "Synthetic working note", "previous_id": None}
+        for user, expected in ((outsider, 404), (admin, 403)):
+            self.client.force_authenticate(user)
+            self.assertEqual(self.client.post(url, initial, format="json").status_code, expected)
+
+        self.client.force_authenticate(clinician)
+        created = self.client.post(url, initial, format="json")
+        self.assertEqual(created.status_code, 201, created.data)
+        first_id = created.data["id"]
+        self.assertEqual(self.client.post(url, initial, format="json").data["id"], first_id)
+        updated = self.client.post(url, {"body": "Revised note", "previous_id": first_id}, format="json")
+        self.assertEqual(updated.status_code, 201, updated.data)
+        self.assertEqual(self.client.post(url, initial, format="json").status_code, 409)
+
+        response = self.client.get("/api/encounters/", {"search": "SENTINEL-SYNTHETIC-NOTES"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data), 1)
+        row = response.data[0]
+        self.assertEqual(row["patient_name"], "Synthetic Intake")
+        self.assertEqual(row["age_at_assessment"], 46)
+        self.assertEqual(row["working_note"], updated.data)
+        self.assertEqual(row["working_note"]["modified_by"], clinician.username)
+        self.assertEqual(row["clinical_activity"]["modified_by"], clinician.username)
+        reread = self.client.get("/api/encounters/").data[0]
+        self.assertEqual(reread["clinical_activity"], row["clinical_activity"])
+        self.assertEqual(self.encounter.working_notes.count(), 2)
+        self.encounter.refresh_from_db()
+        self.assertEqual(self.encounter.clinical_notes, "Synthetic internal note")
+
+        self.client.force_authenticate(admin)
+        row = self.client.get("/api/encounters/").data[0]
+        self.assertIsNone(row["working_note"])
+        self.assertFalse(row["can_edit_working_note"])
+
     def test_exact_clinical_roles_can_update_and_partial_patch_preserves_other_fields(self):
         optometrist = self.user("intake-opto", {"optometrist"}, self.clinic, self.branch)
         response = self.patch(optometrist, {"clinical_notes": "Corrected synthetic note"})
@@ -126,6 +173,26 @@ class ClinicalIntakeAccessTests(TestCase):
             self.patch(super_optometrist, {"clinical_notes": "Superuser explicit-role correction"}).status_code,
             200,
         )
+
+    def test_diabetes_status_requires_documentation_and_preserves_legacy_recall_flag(self):
+        clinician = self.user("diabetes-author", {"optometrist"}, self.clinic, self.branch)
+        self.encounter.is_diabetic = True
+        self.encounter.save(update_fields=["is_diabetic"])
+        response = self.patch(clinician, {"diabetes_status": "unknown"})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["diabetes_status"], "unknown")
+        self.assertTrue(response.data["is_diabetic"])
+
+        response = self.patch(clinician, {"diabetes_status": "no"})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["diabetes_status"], "no")
+        self.assertFalse(response.data["is_diabetic"])
+        self.assertEqual(self.patch(clinician, {"diabetes_status": "yes", "is_diabetic": False}).status_code, 400)
+
+        response = self.patch(clinician, {"diabetes_status": "yes"})
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["diabetes_status"], "yes")
+        self.assertTrue(response.data["is_diabetic"])
 
     def test_nonclinical_and_out_of_scope_users_cannot_update(self):
         users = [
@@ -419,6 +486,39 @@ class OcularDiagnosticWorkflowTests(TestCase):
         self.branch.save(update_fields=["name"])
         encounter.refresh_from_db()
         self.assertEqual(encounter.assessment_location_snapshot["site_name"], "Synthetic community site")
+
+    def test_report_status_sync_preserves_session_attached_after_encounter_load(self):
+        response = self.client.post(
+            "/api/encounters/", self.payload("diabetic_screening"), format="json"
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        stale = ScreeningEncounter.objects.get(pk=response.data["id"])
+        session = AssessmentServiceSession.objects.create(
+            service_date=stale.encounter_date,
+            location_type="clinic",
+            participating_organization=stale.originating_organization,
+            service_branch=stale.service_branch,
+            provider_type="sentinel",
+            status="active",
+            created_by=self.user,
+        )
+        attached = attach_encounter_to_service_session(stale, session, self.user)
+        self.assertIsNone(stale.service_session_id)
+        with self.assertRaises(ValidationError):
+            stale.save(update_fields=["screening_status"])
+
+        report = StructuredReport.objects.create(
+            encounter=stale, patient=stale.patient, review_date=stale.encounter_date
+        )
+        stale.refresh_from_db()
+        self.assertEqual(stale.screening_status, "under_review")
+        report.report_status = "clinic_issued"
+        report.save(update_fields=["report_status"])
+        stale.refresh_from_db()
+        self.assertEqual(stale.screening_status, "completed")
+        self.assertEqual(stale.service_session_id, session.pk)
+        self.assertEqual(stale.service_delivery_snapshot, attached.service_delivery_snapshot)
+        self.assertEqual(stale.assessment_location_snapshot, attached.assessment_location_snapshot)
 
     def test_disabled_clinic_cannot_create_ocular_encounter(self):
         self.profile.ocular_diagnostics_enabled = False
