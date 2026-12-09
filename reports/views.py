@@ -617,6 +617,8 @@ class ClinicReportListView(APIView):
             historical = historical.filter(hq)
 
         data = list(StructuredReportSerializer(structured, many=True, context={"request": request}).data)
+        from .register import portfolio_register_rows
+        data.extend(portfolio_register_rows(user, search=search, status=status_filter))
         for item in HistoricalReportDocumentSerializer(historical, many=True, context={"request": request}).data:
             item = dict(item)
             item.update({
