@@ -1034,6 +1034,10 @@ class OcularDraftConflict(APIException):
     default_code = "stale_ocular_draft"
 
 
+def ocular_preview_revision(assessment, user):
+    return [user.pk, assessment.updated_at.isoformat(), assessment.encounter.updated_at.isoformat()]
+
+
 class OcularDiagnosticAssessmentDetailView(
     generics.RetrieveUpdateAPIView
 ):
@@ -1086,12 +1090,12 @@ class OcularDiagnosticAssessmentDetailView(
                 raise OcularDraftConflict()
 
         complete = serializers.BooleanField().run_validation(self.request.data.get("mark_complete", False))
-        if complete and expected is not None:
+        if complete:
             preview = self.request.session.get(f"ocular_preview:{assessment.pk}")
             changed = any(
                 getattr(assessment, field) != value for field, value in serializer.validated_data.items()
             )
-            if changed or preview != [self.request.user.pk, assessment.updated_at.isoformat()]:
+            if expected is None or changed or preview != ocular_preview_revision(assessment, self.request.user):
                 raise serializers.ValidationError({
                     "detail": "Save and preview the current ocular draft before signing.",
                 })
@@ -1368,7 +1372,7 @@ class OcularDiagnosticAssessmentPDFView(APIView):
             assessment.signed_at = assessment.completed_at = None
             assessment.completed_by = None
             content = build_ocular_report_pdf(assessment, audience=audience, draft=True, enhanced=True)
-            request.session[f"ocular_preview:{assessment.pk}"] = [request.user.pk, assessment.updated_at.isoformat()]
+            request.session[f"ocular_preview:{assessment.pk}"] = ocular_preview_revision(assessment, request.user)
         elif version and version.audience_artifacts:
             if assessment.report_status != "issued" or not financial_clean_pdf_ready(encounter):
                 return Response({"detail": "Signed report distribution is awaiting release clearance."}, status=409)

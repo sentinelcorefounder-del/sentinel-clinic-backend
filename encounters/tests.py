@@ -874,6 +874,18 @@ class OcularDiagnosticWorkflowTests(TestCase):
         self.assertEqual(saved.data["impression"], "Synthetic impression")
         self.assertIsNone(saved.data["signed_at"])
         self.assertEqual(activity.count(), 1)
+        encounter.ocular_assessment.refresh_from_db()
+        saved_revision = encounter.ocular_assessment.updated_at
+        preview = self.client.get(f"{url}pdf/", {"preview": "1", "report_format": "clinician"})
+        self.assertEqual(preview.status_code, 200)
+        rejected = self.client.patch(url, {
+            "mark_complete": True, "expected_updated_at": saved.data["updated_at"],
+        }, format="json")
+        self.assertEqual(rejected.status_code, 400, rejected.data)
+        encounter.ocular_assessment.refresh_from_db()
+        self.assertEqual(encounter.ocular_assessment.updated_at, saved_revision)
+        self.assertFalse(encounter.ocular_assessment.versions.exists())
+        self.assertEqual(activity.count(), 1)
 
     def test_ocular_draft_revision_rejects_a_stale_editor(self):
         encounter = self.create_ocular_encounter("STALE-EDITOR")
@@ -902,9 +914,17 @@ class OcularDiagnosticWorkflowTests(TestCase):
         self.assertEqual(result.status_code, 200, result.data)
         sign_url = f"/api/encounters/{encounter.pk}/ocular-assessment/"
         sign_request = {"mark_complete": True, "expected_updated_at": result.data["updated_at"]}
+        self.assertEqual(self.client.patch(sign_url, {"mark_complete": True}, format="json").status_code, 400)
         self.assertEqual(self.client.patch(sign_url, sign_request, format="json").status_code, 400)
         preview = self.client.get(f"{sign_url}pdf/", {"preview": "1", "report_format": "clinician"})
         self.assertEqual(preview.status_code, 200)
+        other_session = APIClient()
+        other_session.force_authenticate(self.user)
+        self.assertEqual(other_session.patch(sign_url, sign_request, format="json").status_code, 400)
+        encounter.right_unaided_va = "6/24"
+        encounter.save(update_fields=["right_unaided_va", "updated_at"])
+        self.assertEqual(self.client.patch(sign_url, sign_request, format="json").status_code, 400)
+        self.assertEqual(self.client.get(f"{sign_url}pdf/", {"preview": "1"}).status_code, 200)
         signed = self.client.patch(sign_url, sign_request, format="json")
         self.assertEqual(signed.status_code, 200, signed.data)
         assessment = OcularDiagnosticAssessment.objects.get(encounter=encounter)
@@ -920,9 +940,14 @@ class OcularDiagnosticWorkflowTests(TestCase):
         self.assertEqual(correction.status_code, 200, correction.data)
         self.assertEqual(correction.data["report_status"], "returned_to_clinic")
         self.assertEqual(self.client.get(url, {"report_format": "patient", "preview": "1"}).status_code, 200)
-        reissued = self.client.patch(f"/api/encounters/{encounter.pk}/ocular-assessment/", {
-            "management_plan": "Revised synthetic plan", "mark_complete": True,
+        revised = self.client.patch(sign_url, {
+            "management_plan": "Revised synthetic plan",
         }, format="json")
+        self.assertEqual(revised.status_code, 200, revised.data)
+        reissue_request = {"mark_complete": True, "expected_updated_at": revised.data["updated_at"]}
+        self.assertEqual(self.client.patch(sign_url, reissue_request, format="json").status_code, 400)
+        self.assertEqual(self.client.get(url, {"report_format": "patient", "preview": "1"}).status_code, 200)
+        reissued = self.client.patch(sign_url, reissue_request, format="json")
         self.assertEqual(reissued.status_code, 200, reissued.data)
         assessment.refresh_from_db()
         self.assertNotEqual(original.pk, assessment.current_version_id)
