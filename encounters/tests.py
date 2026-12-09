@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from organizations.models import Organization, OrganizationBranch, OrganizationProfile
 from patients.models import MasterPatient, Patient
-from users.models import ClinicalProfessionalProfile, UserBranchAccess, UserOrganization
+from users.models import ClinicalProfessionalProfile, UserBranchAccess, UserOrganization, UserSecurityProfile
 from finance.models import (
     EncounterFinancialRecord,
     OrganizationWallet,
@@ -981,6 +981,27 @@ class OcularDiagnosticWorkflowTests(TestCase):
             "expected_version": assessment.current_version_id, "reason": "Already accessed",
         }, format="json")
         self.assertEqual(denied.status_code, 409)
+        amendment_payload = {
+            "expected_version": assessment.current_version_id,
+            "reason": "Reviewed correction to the signed assessment",
+            "request_amendment": True,
+        }
+        requested = self.client.post(correction_url, amendment_payload, format="json")
+        self.assertEqual(requested.status_code, 202, requested.data)
+        retry = self.client.post(correction_url, amendment_payload, format="json")
+        self.assertEqual(retry.data, requested.data)
+        ops_url = f"/api/ops/clinical-reports/ocular/{encounter.pk}/"
+        self.assertEqual(self.client.get(ops_url).status_code, 403)
+        ops_user = User.objects.create_user("synthetic-amendment-ops")
+        ops_user.groups.add(Group.objects.get_or_create(name="sentinel_ops")[0])
+        UserSecurityProfile.objects.create(user=ops_user, is_internal_sentinel_staff=True)
+        other_session.force_authenticate(ops_user)
+        amendment_detail = other_session.get(ops_url)
+        self.assertEqual(amendment_detail.status_code, 200, amendment_detail.data)
+        self.assertEqual(amendment_detail.data["amendment_request"]["reason"], amendment_payload["reason"])
+        assessment.refresh_from_db()
+        self.assertEqual(assessment.report_status, "issued")
+        self.assertEqual(assessment.current_version.audience_artifacts, artifacts)
 
     def test_ocular_pdf_is_clinic_branded_and_excludes_ai_output(self):
         self.clinic.report_footer_note = "Independent clinical eye report."

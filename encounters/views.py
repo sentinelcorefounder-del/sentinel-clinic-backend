@@ -1311,19 +1311,37 @@ class OcularDiagnosticAssessmentCorrectionView(OcularDiagnosticAssessmentDetailV
         inputs = serializers.Serializer(data=request.data)
         inputs.fields["reason"] = serializers.CharField(max_length=1000)
         inputs.fields["expected_version"] = serializers.IntegerField(min_value=1)
+        inputs.fields["request_amendment"] = serializers.BooleanField(required=False, default=False)
         inputs.is_valid(raise_exception=True)
         reason = inputs.validated_data["reason"]
         version = assessment.current_version
         if not version or version.pk != inputs.validated_data["expected_version"]:
             return Response({"detail": "The report version changed. Reload before correcting."}, status=409)
-        if (
-            assessment.report_status != "issued" or encounter.hospital_referral_id
-            or not version.audience_artifacts
+        requires_formal_review = (
+            encounter.hospital_referral_id or not version.audience_artifacts
             or OpsAuditLog.objects.filter(
                 action="clean_report_accessed", entity_type="ocular_report",
                 entity_id=str(assessment.pk), metadata__report_version_id=version.pk,
             ).exists()
-        ):
+        )
+        if inputs.validated_data["request_amendment"]:
+            if assessment.report_status != "issued":
+                return Response({"detail": "Formal amendment applies to an issued report."}, status=409)
+            if not requires_formal_review:
+                return Response({"detail": "Open a correction draft for this unaccessed report."}, status=409)
+            amendment = record_patient_event(
+                patient=encounter.patient, encounter_id=encounter.encounter_id,
+                event_key=f"encounter:{encounter.pk}:ocular-amendment-request:v{version.version_number}",
+                category="encounter", event_type="ocular_amendment_requested",
+                title="Ocular report amendment requested",
+                source_type="ocular_report", source_id=assessment.pk,
+                actor=request.user, organization=clinic, visibility="clinic_ops",
+                metadata={"version_id": version.pk, "version": version.version_number, "reason": reason},
+            )
+            if amendment.metadata["reason"] != reason:
+                return Response({"detail": "An amendment request already exists for this version."}, status=409)
+            return Response({"amendment_request_id": amendment.pk}, status=202)
+        if assessment.report_status != "issued" or requires_formal_review:
             return Response({"detail": "This version requires formal amendment review."}, status=409)
         assessment.report_status = "returned_to_clinic"
         assessment.ops_review_note = reason

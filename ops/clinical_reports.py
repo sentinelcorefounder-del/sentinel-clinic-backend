@@ -5,6 +5,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from audit.models import PatientTimelineEvent
 from encounters.models import OcularDiagnosticAssessment
 from encounters.serializers import OcularDiagnosticAssessmentSerializer
 from reports.models import EyeHealthScreeningReport, HistoricalReportDocument, StructuredReport
@@ -216,10 +217,21 @@ class OpsOcularReportDetailView(APIView):
         referral = _referral(encounter)
         signed_snapshot = assessment.current_version.clinical_snapshot if assessment.current_version_id else {}
         signed_clinician = assessment.current_version.clinician_snapshot if assessment.current_version_id else assessment.signer_snapshot
+        amendment = PatientTimelineEvent.objects.filter(
+            patient_id=encounter.patient_id, event_type="ocular_amendment_requested",
+            source_type="ocular_report", source_id=str(assessment.pk),
+            metadata__version_id=assessment.current_version_id,
+        ).select_related("actor").first() if assessment.current_version_id else None
         return Response({
             "assessment": OcularDiagnosticAssessmentSerializer(assessment, context={"request": request}).data,
             "signed_snapshot": signed_snapshot,
             "signed_clinician": signed_clinician,
+            "amendment_request": {
+                "version": amendment.metadata["version"],
+                "reason": amendment.metadata["reason"],
+                "requested_at": amendment.occurred_at,
+                "requested_by": (amendment.actor.get_full_name() or amendment.actor.get_username()) if amendment.actor else "",
+            } if amendment else None,
             "context": {
                 "encounter_id": encounter.id,
                 "encounter_reference": encounter.encounter_id,
