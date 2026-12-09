@@ -321,6 +321,12 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         self.assertEqual(response.status_code, 200)
         text = " ".join(page.extract_text() or "" for page in PdfReader(BytesIO(response.content)).pages)
         self.assertNotIn("DRAFT — NOT FOR DISTRIBUTION", text)
+        correction = self.client.post(f"/api/reports/eye-health/{report.pk}/correction/", {
+            "reason": "Amend a report after its clean PDF was accessed",
+        }, format="json")
+        self.assertEqual(correction.status_code, 409, correction.data)
+        report.refresh_from_db()
+        self.assertEqual(report.status, report.Status.FINALIZED)
 
     def test_standard_ready_for_release_record_still_requires_capture_for_clean_pdf(self):
         report = self.preview_and_finalize(self.save_draft())
@@ -591,6 +597,10 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         bundle = PdfReader(BytesIO(response.content))
         self.assertIn("UNCHANGED DIABETIC REPORT COMPONENT", bundle.pages[0].extract_text())
         self.assertIn("Diabetic Retinal and Glaucoma-Risk Assessment Report", bundle.pages[1].extract_text())
+        correction = self.client.post(f"/api/reports/eye-health/{eye_report.pk}/correction/", {
+            "reason": "Amend an accessed combined assessment",
+        }, format="json")
+        self.assertEqual(correction.status_code, 409, correction.data)
         eye_report.refresh_from_db()
 
     def test_targeted_title_limitation_and_safe_deterministic_wording(self):

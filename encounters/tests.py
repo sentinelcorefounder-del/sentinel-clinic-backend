@@ -977,6 +977,12 @@ class OcularDiagnosticWorkflowTests(TestCase):
             response = self.client.get(url, {"report_format": audience})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(hashlib.sha256(response.content).hexdigest(), artifacts[audience]["sha256"])
+        historic = self.client.get(url, {"superseded_version": original.pk, "report_format": "clinician"})
+        self.assertEqual(historic.status_code, 200)
+        self.assertIn("superseded", historic["Content-Disposition"])
+        self.assertEqual(hashlib.sha256(historic.content).hexdigest(), original.audience_artifacts["clinician"]["sha256"])
+        current_as_historic = self.client.get(url, {"superseded_version": assessment.current_version_id})
+        self.assertEqual(current_as_historic.status_code, 404)
         denied = self.client.post(correction_url, {
             "expected_version": assessment.current_version_id, "reason": "Already accessed",
         }, format="json")
@@ -999,6 +1005,35 @@ class OcularDiagnosticWorkflowTests(TestCase):
         amendment_detail = other_session.get(ops_url)
         self.assertEqual(amendment_detail.status_code, 200, amendment_detail.data)
         self.assertEqual(amendment_detail.data["amendment_request"]["reason"], amendment_payload["reason"])
+        decision_url = f"{ops_url}amendment-decision/"
+        decision_data = {
+            "amendment_request_id": requested.data["amendment_request_id"],
+            "expected_version": assessment.current_version_id,
+            "decision": "approved", "reason": "Independent review supports a clinical amendment",
+        }
+        self.assertFalse(amendment_detail.data["amendment_request"]["can_decide"])
+        self.assertEqual(other_session.post(decision_url, decision_data, format="json").status_code, 403)
+        reviewer_role = Group.objects.get_or_create(name="reviewer")[0]
+        ops_role = Group.objects.get(name="sentinel_ops")
+        self.user.groups.add(reviewer_role, ops_role)
+        UserSecurityProfile.objects.create(user=self.user, is_internal_sentinel_staff=True)
+        self.assertEqual(self.client.post(decision_url, decision_data, format="json").status_code, 403)
+        ops_user.groups.add(reviewer_role)
+        self.assertEqual(other_session.post(decision_url, decision_data, format="json").status_code, 403)
+        ClinicalProfessionalProfile.objects.create(
+            user=ops_user, display_name="Synthetic independent reviewer", professional_role="Optometrist",
+            registration_number="SYN-REVIEW", is_verified=True,
+        )
+        stale = other_session.post(decision_url, {**decision_data, "expected_version": original.pk}, format="json")
+        self.assertEqual(stale.status_code, 409)
+        decided = other_session.post(decision_url, decision_data, format="json")
+        self.assertEqual(decided.status_code, 200, decided.data)
+        self.assertEqual(other_session.post(decision_url, decision_data, format="json").data, decided.data)
+        changed = other_session.post(decision_url, {**decision_data, "decision": "rejected"}, format="json")
+        self.assertEqual(changed.status_code, 409)
+        detail = other_session.get(ops_url).data["amendment_request"]
+        self.assertEqual(detail["decision"], "approved")
+        self.assertEqual(detail["decision_reason"], decision_data["reason"])
         assessment.refresh_from_db()
         self.assertEqual(assessment.report_status, "issued")
         self.assertEqual(assessment.current_version.audience_artifacts, artifacts)

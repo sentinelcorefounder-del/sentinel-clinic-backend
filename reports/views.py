@@ -23,6 +23,7 @@ from common.tenant import get_user_organization
 from organizations.models import OrganizationProfile
 from organizations.services.branches import accessible_branch_ids
 from uploads.models import ImageUpload
+from .amendments import targeted_requires_amendment
 from .models import (
     EyeHealthScreeningReport, HistoricalReportDocument, ReportClinicalResponsibility,
     StructuredReport, ReportStatusEvent,
@@ -1184,6 +1185,8 @@ class EyeHealthScreeningCorrectionView(APIView):
             return Response(EyeHealthScreeningReportSerializer(report, context={"request": request}).data)
         if report.status != report.Status.FINALIZED or not report.finalized_version:
             return Response({"detail": "Only a finalized report can enter correction."}, status=409)
+        if targeted_requires_amendment(report):
+            return Response({"detail": "This report requires formal clinical amendment review."}, status=409)
         report.status = report.Status.DRAFT
         report.correction_reason = reason
         report.correction_source_version = report.finalized_version
@@ -1280,6 +1283,8 @@ class EyeHealthScreeningOpsReturnView(APIView):
             return Response({"detail": "Clinic-direct reports do not require Ops review."}, status=400)
         if report.status != report.Status.FINALIZED or not report.finalized_version_id:
             return Response({"detail": "Only a clinician-finalized report can be returned."}, status=409)
+        if targeted_requires_amendment(report):
+            return Response({"detail": "This report requires formal clinical amendment review."}, status=409)
         if report.review_status not in {report.ReviewStatus.AWAITING_OPS, report.ReviewStatus.LEGACY}:
             return Response({"detail": f"This report is not awaiting Ops review. Current review status: {report.review_status}."}, status=409)
         report.status = report.Status.DRAFT
@@ -1314,10 +1319,11 @@ class EyeHealthScreeningOpsReturnView(APIView):
 class EyeHealthScreeningPDFView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @transaction.atomic
     def get(self, request, pk):
         from uploads.access import can_access_clinical_asset
         report = get_object_or_404(
-            EyeHealthScreeningReport.objects.select_related(
+            EyeHealthScreeningReport.objects.select_for_update(of=("self",)).select_related(
                 "encounter__patient__assigned_clinic", "encounter__patient__assigned_branch",
                 "encounter__service_branch", "finalized_version",
             ), pk=pk,
@@ -1434,6 +1440,7 @@ class EyeHealthScreeningReleaseView(APIView):
 class CombinedScreeningBundleView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @transaction.atomic
     def get(self, request, encounter_id):
         from encounters.models import ScreeningEncounter
         from uploads.access import can_access_clinical_asset
@@ -1448,7 +1455,9 @@ class CombinedScreeningBundleView(APIView):
         if audience not in {"patient", "clinician"}:
             return Response({"detail": "Report format must be patient or clinician."}, status=400)
         diabetic = getattr(encounter, "structured_report", None)
-        screening = getattr(encounter, "eye_health_report", None)
+        screening = EyeHealthScreeningReport.objects.select_for_update(of=("self",)).select_related(
+            "finalized_version", "hospital_released_version",
+        ).filter(encounter=encounter).first()
         if (
             not diabetic or diabetic.report_status != "issued" or not diabetic.issued_version
             or not diabetic.issued_version.pdf_object_key

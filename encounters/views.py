@@ -1388,6 +1388,26 @@ class OcularDiagnosticAssessmentPDFView(APIView):
         if audience not in {"patient", "clinician"}:
             return Response({"detail": "Report format must be patient or clinician."}, status=400)
         version = assessment.current_version
+        previous_version = request.query_params.get("superseded_version")
+        if previous_version is not None:
+            if not exact_clinical_authority(request.user):
+                raise PermissionDenied("Clinical authority is required to access superseded reports.")
+            if not version or assessment.report_status != "issued" or not financial_clean_pdf_ready(encounter):
+                return Response({"detail": "Superseded reports are available after replacement release clearance."}, status=409)
+            version_id = serializers.IntegerField(min_value=1).run_validation(previous_version)
+            source = get_object_or_404(assessment.versions, pk=version_id, version_number__lt=version.version_number)
+            try:
+                content = read_pdf_artifact(source.audience_artifacts[audience])
+            except (ValidationError, KeyError):
+                return Response({"detail": "The signed historical PDF is unavailable."}, status=409)
+            audit_clean_pdf_access(
+                actor=request.user, report_kind="ocular_report", report_id=assessment.pk,
+                version_id=source.pk, audience=audience, context="superseded_clinical_audit",
+            )
+            response = HttpResponse(content, content_type="application/pdf")
+            response["Content-Disposition"] = f'inline; filename="{encounter.encounter_id}-v{source.version_number}-superseded-{audience}.pdf"'
+            response["Cache-Control"] = "private, no-store"
+            return response
         if request.query_params.get("preview") == "1" and assessment.report_status in {"draft", "returned_to_clinic"}:
             assessment.current_version = None
             assessment.signer_snapshot = {}
