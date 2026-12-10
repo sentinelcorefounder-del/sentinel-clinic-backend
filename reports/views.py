@@ -78,12 +78,11 @@ class HistoricalReportAccessMixin:
         if user.is_superuser or has_internal_ops_authority(user):
             return True
         org = get_user_organization(user)
-        return bool(
-            org and (
-                encounter.originating_organization_id == org.id
-                or encounter.patient.assigned_clinic_id == org.id
-            )
-        )
+        if not org or org.organization_type != "clinic" or encounter.patient.assigned_clinic_id != org.id:
+            return False
+        branches = accessible_branch_ids(user, org)
+        branch_id = encounter.service_branch_id or encounter.patient.assigned_branch_id
+        return branches is None or branch_id in branches
 
     def _encounter(self, request, encounter_id):
         from encounters.models import ScreeningEncounter
@@ -206,20 +205,27 @@ class PatientHistoricalReportListView(HistoricalReportAccessMixin, APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, patient_id):
+        from django.db.models import Q
         from patients.models import Patient
         patient = get_object_or_404(Patient.objects.select_related("assigned_clinic"), pk=patient_id)
+        branches = None
         if not (request.user.is_superuser or has_internal_ops_authority(request.user)):
             org = get_user_organization(request.user)
-            if not org or patient.assigned_clinic_id != org.id:
+            if not org or org.organization_type != "clinic" or patient.assigned_clinic_id != org.id:
                 raise PermissionDenied("You do not have access to this patient.")
+            branches = accessible_branch_ids(request.user, org)
         items = HistoricalReportDocument.objects.select_related(
             "encounter__historical_finance__collecting_organization", "patient",
             "hospital_referral__source_hospital", "uploaded_by",
         ).filter(patient=patient)
+        if branches is not None:
+            items = items.filter(Q(encounter__service_branch_id__in=branches) | Q(
+                encounter__service_branch__isnull=True, patient__assigned_branch_id__in=branches,
+            ))
         return Response(HistoricalReportDocumentSerializer(items, many=True, context={"request": request}).data)
 
 
-class HistoricalReportContentView(APIView):
+class HistoricalReportContentView(HistoricalReportAccessMixin, APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, pk):
@@ -229,13 +235,8 @@ class HistoricalReportContentView(APIView):
                 "hospital_referral__source_hospital",
             ), pk=pk,
         )
-        allowed = request.user.is_superuser or has_internal_ops_authority(request.user)
+        allowed = self._can_read_encounter(request.user, item.encounter)
         org = get_user_organization(request.user)
-        if org and (
-            item.encounter.originating_organization_id == org.id
-            or item.encounter.patient.assigned_clinic_id == org.id
-        ):
-            allowed = True
         if (
             org and org.organization_type == "hospital" and item.hospital_visible
             and item.hospital_referral_id and item.hospital_referral.source_hospital_id == org.id

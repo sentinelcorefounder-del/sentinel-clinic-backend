@@ -9,7 +9,7 @@ from organizations.models import Organization, OrganizationBranch
 from patients.models import Patient
 from encounters.models import ScreeningEncounter
 from referrals.models import HospitalReferral
-from users.models import UserOrganization, UserSecurityProfile
+from users.models import UserBranchAccess, UserOrganization, UserSecurityProfile
 from reports.models import HistoricalReportDocument
 
 
@@ -60,6 +60,24 @@ class HistoricalReportTests(APITestCase):
         response = self.client.post(f"/api/reports/historical/encounter/{self.encounter.pk}/", {"document": self.pdf(), "report_date": "2026-08-01", "hospital_visible": "false"}, format="multipart")
         self.assertEqual(response.status_code, 201)
         self.assertFalse(hasattr(self.encounter, "structured_report"))
+
+    def test_private_historical_reports_enforce_hospital_visibility_and_clinic_branch(self):
+        self.client.force_authenticate(self.clinician)
+        uploaded = self.client.post(f"/api/reports/historical/encounter/{self.encounter.pk}/", {
+            "document": self.pdf(), "report_date": "2026-08-01", "hospital_visible": "false",
+        }, format="multipart")
+        self.assertEqual(uploaded.status_code, 201, uploaded.data)
+        content = f"/api/reports/historical/{uploaded.data['id']}/content/"
+        self.encounter.originating_organization = self.hospital
+        self.encounter.save(update_fields=["originating_organization"])
+        self.client.force_authenticate(self.hospital_user)
+        self.assertEqual(self.client.get(content).status_code, 403)
+
+        other = OrganizationBranch.objects.create(organization=self.clinic, branch_code="OTHER", name="Other")
+        UserBranchAccess.objects.create(user=self.clinician, branch=other)
+        self.client.force_authenticate(self.clinician)
+        self.assertEqual(self.client.get(content).status_code, 403)
+        self.assertEqual(self.client.get(f"/api/reports/historical/encounter/{self.encounter.pk}/").status_code, 403)
 
     def test_ops_register_searches_historical_documents_under_existing_permissions(self):
         self.client.force_authenticate(self.clinician)
