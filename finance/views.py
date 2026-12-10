@@ -576,9 +576,7 @@ class PartnerContractViewSet(FinanceAdminViewSet):
         keep it at 100% when the gross price changes; otherwise preserve the
         existing allocation terms exactly.
         """
-        source_rules = list(current.allocation_rules.all().order_by("priority", "id"))
-        if not source_rules:
-            return
+        source_rules = list(current.allocation_rules.filter(is_active=True).order_by("priority", "id"))
 
         single_full_fixed = (
             len(source_rules) == 1
@@ -602,11 +600,20 @@ class PartnerContractViewSet(FinanceAdminViewSet):
                 priority=source.priority,
                 is_active=source.is_active,
             )
+        PartnerContractViewSet._validate_revision_allocations(replacement)
+
+    @staticmethod
+    def _validate_revision_allocations(rule):
+        allocations = list(rule.allocation_rules.filter(is_active=True))
+        allocated_total = sum(item.calculate(rule.gross_amount) for item in allocations)
+        if not allocations or allocated_total != rule.gross_amount:
+            raise DRFValidationError({"allocation_rules": "Active allocations must add up to the revised gross amount."})
 
     @action(detail=True, methods=["post"], url_path="revise-pricing")
     @transaction.atomic
     def revise_pricing(self, request, pk=None):
         contract = self.get_object()
+        contract = PartnerContract.objects.select_for_update().get(pk=contract.pk)
         incoming_rules = request.data.get("pricing_rules", [])
         if not isinstance(incoming_rules, list) or not incoming_rules:
             return Response(
@@ -621,37 +628,35 @@ class PartnerContractViewSet(FinanceAdminViewSet):
             "priority", "effective_from", "effective_to", "notes",
         }
         for rule_data in incoming_rules:
+            if not isinstance(rule_data, dict):
+                raise DRFValidationError({"pricing_rules": "Each pricing rule must be an object."})
             service_type = rule_data.get("service_type")
             current = contract.pricing_rules.filter(
                 service_type=service_type, is_active=True
             ).order_by("-version", "-effective_from", "-id").first()
             payload = {key: value for key, value in rule_data.items() if key in allowed_fields}
             payload.update({"contract": contract.id, "is_active": True})
-            if current and current.financial_records.exists():
-                proposed_start = parse_date(str(payload.get("effective_from", "")))
+            if current and (current.supersedes_id or current.financial_records.exists()):
+                try:
+                    proposed_start = parse_date(str(payload.get("effective_from", "")))
+                except ValueError:
+                    proposed_start = None
                 if not proposed_start or proposed_start <= current.effective_from:
-                    return Response(
-                        {
-                            "detail": (
-                                f"New {service_type} pricing must start after "
-                                f"{current.effective_from}."
-                            )
-                        },
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
+                    raise DRFValidationError({
+                        "effective_from": f"New {service_type} pricing must start after {current.effective_from}."
+                    })
                 payload["version"] = current.version + 1
                 payload["supersedes"] = current.id
                 serializer = PricingRuleSerializer(data=payload)
                 serializer.is_valid(raise_exception=True)
                 new_rule = serializer.save()
                 self._clone_revision_allocations(current, new_rule)
-                current.is_active = False
                 current.effective_to = new_rule.effective_from - timedelta(days=1)
-                current.save(update_fields=["is_active", "effective_to", "updated_at"])
+                current.save(update_fields=["effective_to", "updated_at"])
             elif current:
                 serializer = PricingRuleSerializer(current, data=payload, partial=True)
                 serializer.is_valid(raise_exception=True)
-                serializer.save()
+                self._validate_revision_allocations(serializer.save())
             else:
                 payload.setdefault("version", 1)
                 serializer = PricingRuleSerializer(data=payload)

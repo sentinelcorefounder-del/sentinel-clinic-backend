@@ -745,6 +745,33 @@ class VersionedPricingAndSettlementTests(WalletEngineTests):
             user.groups.add(Group.objects.get_or_create(name=role)[0])
             UserSecurityProfile.objects.update_or_create(user=user, defaults={"is_internal_sentinel_staff": True})
 
+    def test_revision_with_unbalanced_allocations_preserves_previous_pricing(self):
+        administrator = get_user_model().objects.create_user(username="pricing-administrator")
+        administrator.groups.add(Group.objects.get_or_create(name="finance_admin")[0])
+        UserSecurityProfile.objects.update_or_create(
+            user=administrator, defaults={"is_internal_sentinel_staff": True},
+        )
+        self.client.force_login(administrator)
+        original_end = self.rule.effective_to
+        response = self.client.post(
+            f"/api/finance/contracts/{self.contract.pk}/revise-pricing/",
+            {
+                "pricing_rules": [{
+                    "name": self.rule.name,
+                    "service_type": self.rule.service_type,
+                    "gross_amount": "16000.00",
+                    "effective_from": (self.rule.effective_from + timedelta(days=1)).isoformat(),
+                }],
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn("allocation_rules", response.json())
+        self.rule.refresh_from_db()
+        self.assertTrue(self.rule.is_active)
+        self.assertEqual(self.rule.effective_to, original_end)
+        self.assertFalse(self.rule.superseded_by.exists())
+
     def test_volume_tier_is_applied_and_frozen_in_snapshot(self):
         self.rule.max_monthly_volume = 1
         self.rule.save(update_fields=["max_monthly_volume", "updated_at"])
