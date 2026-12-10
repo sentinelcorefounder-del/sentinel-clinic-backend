@@ -443,6 +443,29 @@ class OnwardReferralTests(TestCase):
         self.assertTrue(source_is_stale(letter))
         self.assertNotIn("retinal", eligibility(self.encounter)["eligible_sources"])
 
+    def test_follow_up_tracks_a_finalized_version_and_requires_clinical_closure(self):
+        referral = self.finalize()
+        make_available(user=self.optometrist, referral=referral, idempotency_key="follow-up")
+        url = f"/api/onward-referrals/{referral.referral_uuid}/versions/1/follow-up/"
+        self.client.force_authenticate(self.hospital_user)
+        self.assertEqual(self.client.post(url, {"stage": "attended"}, format="json").status_code, 409)
+        for stage in ("acknowledged", "booked", "attended"):
+            response = self.client.post(url, {"stage": stage}, format="json")
+            self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.client.post(url, {"stage": "attended"}, format="json").status_code, 200)
+        data = {"stage": "outcome_recorded", "note": "Synthetic outcome"}
+        self.assertEqual(self.client.post(url, data, format="json").status_code, 403)
+        self.client.force_authenticate(self.optometrist)
+        self.assertEqual(self.client.post(url, data, format="json").status_code, 201)
+        closed = self.client.post(url, {"stage": "closed", "note": "Follow-up complete"}, format="json")
+        self.assertEqual(closed.status_code, 201, closed.data)
+        self.assertEqual(len(self.client.get(url).data), 5)
+        self.assertEqual(closed.data[-1]["note"], "Follow-up complete")
+        self.client.force_authenticate(self.hospital_user)
+        self.assertNotIn("note", self.client.get(url).data[-1])
+        referral.current_version.refresh_from_db()
+        self.assertEqual(referral.current_version.status, "finalized")
+
     def test_originating_and_registered_recipient_isolation(self):
         referral = self.finalize()
         make_available(user=self.optometrist, referral=referral, idempotency_key="origin-1")

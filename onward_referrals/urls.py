@@ -1,7 +1,7 @@
 from django.urls import path
 
 from .views import (
-    AvailabilityView, DocumentView, EligibilityView, FinalizeView,
+    AvailabilityView, DocumentView, EligibilityView, FinalizeView, FollowUpView,
     OnwardReferralDetailView, OnwardReferralListCreateView, PreviewView,
     RegisteredHospitalListView, ResponsibilityView, SupersedeView, VoidView,
 )
@@ -18,4 +18,5 @@ urlpatterns = [
     path("<uuid:referral_uuid>/availability/", AvailabilityView.as_view(), name="onward-availability"),
     path("<uuid:referral_uuid>/preview/", PreviewView.as_view(), name="onward-preview"),
     path("<uuid:referral_uuid>/versions/<int:version_number>/document/", DocumentView.as_view(), name="onward-document"),
+    path("<uuid:referral_uuid>/versions/<int:version_number>/follow-up/", FollowUpView.as_view(), name="onward-follow-up"),
 ]

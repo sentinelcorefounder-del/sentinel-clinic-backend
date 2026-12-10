@@ -3,6 +3,7 @@ from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
+from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -14,7 +15,7 @@ from organizations.models import Organization
 from organizations.services.branches import accessible_branch_ids
 from uploads.storage import get_private_clinical_storage
 
-from .models import OnwardReferral, OnwardReferralAccessEvent, OnwardReferralEvent
+from .models import OnwardReferral, OnwardReferralAccessEvent, OnwardReferralEvent, OnwardReferralVersion
 from .permissions import (
     clinic_can_view, clinic_can_view_encounter, clinical_capabilities,
     hospital_can_view, is_clinic_admin, require_current_author, role_names,
@@ -279,6 +280,65 @@ class AvailabilityView(APIView):
         referral = _referral(referral_uuid)
         value = make_available(user=request.user, referral=referral, idempotency_key=request.headers.get("Idempotency-Key") or request.data.get("idempotency_key"))
         return Response({"state": value.state, "granted_at": value.granted_at})
+
+
+class FollowUpView(APIView):
+    permission_classes = [IsAuthenticated]
+    stages = ("acknowledged", "booked", "attended", "outcome_recorded", "closed")
+
+    def _records(self, request, referral, version):
+        if not _can_view(request.user, referral, version):
+            raise PermissionDenied("You cannot access this referral version.")
+        return version.events.filter(event_type="follow_up").order_by("created_at", "pk")
+
+    @staticmethod
+    def _history(records, *, include_notes):
+        return [{
+            "stage": event.metadata["stage"], "recorded_at": event.created_at,
+            **({"note": event.safe_note} if include_notes else {}),
+        } for event in records]
+
+    def get(self, request, referral_uuid, version_number):
+        referral = _referral(referral_uuid)
+        version = get_object_or_404(referral.versions, version_number=version_number)
+        return Response(self._history(
+            self._records(request, referral, version), include_notes=clinic_can_view(request.user, referral),
+        ))
+
+    @transaction.atomic
+    def post(self, request, referral_uuid, version_number):
+        referral = get_object_or_404(OnwardReferral.objects.select_for_update(), referral_uuid=referral_uuid)
+        version = get_object_or_404(referral.versions, version_number=version_number)
+        records = self._records(request, referral, version)
+        organization = get_user_organization(request.user)
+        from_clinic = not hospital_can_view(request.user, version)
+        if from_clinic:
+            require_current_author(request.user, referral)
+        elif not version.availabilities.filter(recipient_organization=organization, state="active").exists():
+            raise PermissionDenied("Only the active recipient may update follow-up.")
+
+        data = serializers.Serializer(data=request.data)
+        data.fields["stage"] = serializers.ChoiceField(choices=self.stages)
+        data.fields["note"] = serializers.CharField(max_length=255, required=False, default="", allow_blank=True)
+        data.is_valid(raise_exception=True)
+        stage, note = data.validated_data["stage"], data.validated_data["note"]
+        latest = records.last()
+        if version.pk != referral.current_version_id or version.status != OnwardReferralVersion.Status.FINALIZED:
+            return Response({"detail": "Use the current finalized referral version."}, status=409)
+        if latest and latest.metadata["stage"] == stage and latest.actor_id == request.user.pk and latest.safe_note == note:
+            return Response(self._history(records, include_notes=from_clinic))
+        expected = self.stages.index(latest.metadata["stage"]) + 1 if latest else 0
+        if expected >= len(self.stages) or self.stages[expected] != stage:
+            return Response({"detail": "The referral follow-up stage has changed or is out of order."}, status=409)
+        if stage in {"outcome_recorded", "closed"}:
+            require_current_author(request.user, referral)
+            if not note:
+                raise ValidationError({"note": "Record the clinical outcome or closure reason."})
+        OnwardReferralEvent.objects.create(
+            referral=referral, version=version, actor=request.user, event_type="follow_up",
+            safe_note=note, metadata={"stage": stage, "organization_id": getattr(organization, "pk", None)},
+        )
+        return Response(self._history(records, include_notes=from_clinic), status=201)
 
 
 class PreviewView(APIView):
