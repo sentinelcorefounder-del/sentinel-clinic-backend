@@ -534,7 +534,7 @@ def _control_snapshot(action_request):
 def _requires_controlled_treasury_correction(entry):
     return entry is not None and (
         entry.metadata.get("sentinel_treasury_prefunding") is True
-        or entry.metadata.get("direction") == "captured_prefunding_return"
+        or entry.metadata.get("direction") in {"captured_prefunding_return", "unused_prefunding_debit", "unused_prefunding_return"}
         or TreasuryTransfer.objects.filter(ledger_entry=entry).exists()
     )
 
@@ -546,13 +546,32 @@ def create_finance_action_request(
 ):
     from .models import FinanceActionRequest, FinanceControlAudit, OrganizationWallet
 
-    if action_type == FinanceActionRequest.ActionType.TREASURY_REVERSAL or _requires_controlled_treasury_correction(related_entry):
+    prefunding_return = action_type == FinanceActionRequest.ActionType.PREFUNDING_RETURN
+    if action_type == FinanceActionRequest.ActionType.TREASURY_REVERSAL or (
+        not prefunding_return and _requires_controlled_treasury_correction(related_entry)
+    ):
         raise ValidationError("Use the controlled Treasury reversal request lifecycle.")
+    if prefunding_return:
+        from .complimentary import require_role
+        from .prefunding import lock_prefunding_wallets, returnable_prefunding
+
+        require_role(requested_by, "operator")
+        if not related_entry or financial_record is not None:
+            raise ValidationError("Select an original Treasury prefunding credit without an encounter charge.")
+        wallet, treasury = lock_prefunding_wallets(wallet.pk, related_entry)
     key = _require_idempotency_key(idempotency_key)
     existing = FinanceActionRequest.objects.filter(idempotency_key=key).first()
     if existing:
+        if prefunding_return and (
+            existing.action_type != action_type or existing.wallet_id != wallet.pk
+            or existing.related_entry_id != related_entry.pk or existing.requested_by_id != requested_by.pk
+            or existing.amount != _money(amount) or existing.reason != str(reason or "").strip()
+            or existing.external_reference != str(external_reference or "").strip()
+        ):
+            raise ValidationError("The request identifier already belongs to a different finance action.")
         return existing
-    wallet = OrganizationWallet.objects.select_for_update().get(pk=wallet.pk)
+    if not prefunding_return:
+        wallet = OrganizationWallet.objects.select_for_update().get(pk=wallet.pk)
     request = FinanceActionRequest(
         action_type=action_type, wallet=wallet, financial_record=financial_record,
         related_entry=related_entry, amount=Decimal(str(amount)).quantize(Decimal("0.01")),
@@ -561,6 +580,9 @@ def create_finance_action_request(
         idempotency_key=key, requested_by=requested_by,
     )
     request.full_clean()
+    if prefunding_return:
+        if request.amount <= 0 or request.amount > returnable_prefunding(related_entry, wallet, treasury):
+            raise ValidationError("Return amount exceeds verified unused Treasury prefunding.")
     if action_type == FinanceActionRequest.ActionType.REVERSAL and related_entry is None:
         raise ValidationError("A reversal must identify the ledger entry being reversed.")
     if financial_record and financial_record.allocations.filter(
@@ -592,7 +614,13 @@ def approve_finance_action_request(action_request, *, decided_by):
     request = FinanceActionRequest.objects.select_for_update(of=("self",)).select_related(
         "wallet", "financial_record", "related_entry"
     ).get(pk=action_request.pk)
-    if _requires_controlled_treasury_correction(request.related_entry):
+    prefunding_return = request.action_type == FinanceActionRequest.ActionType.PREFUNDING_RETURN
+    if prefunding_return:
+        from .complimentary import require_role
+        from .prefunding import lock_prefunding_wallets, post_prefunding_return
+
+        require_role(decided_by, "approver")
+    elif _requires_controlled_treasury_correction(request.related_entry):
         raise ValidationError("Use the controlled Treasury reversal request lifecycle.")
     if request.status == FinanceActionRequest.Status.APPROVED:
         return request
@@ -600,8 +628,24 @@ def approve_finance_action_request(action_request, *, decided_by):
         raise ValidationError("Only a pending request can be approved.")
     if request.requested_by_id == getattr(decided_by, "id", None):
         raise ValidationError("Maker-checker control: the requester cannot approve this action.")
-    wallet = OrganizationWallet.objects.select_for_update().get(pk=request.wallet_id)
-    before = _control_snapshot(request)
+    if prefunding_return:
+        if not request.related_entry_id or request.financial_record_id:
+            raise ValidationError("An original prefunding credit is required without an encounter charge.")
+        wallet, treasury = lock_prefunding_wallets(request.wallet_id, request.related_entry)
+        before = _control_snapshot(request)
+        entry, treasury_entry = post_prefunding_return(request, wallet, treasury, decided_by)
+    else:
+        wallet = OrganizationWallet.objects.select_for_update().get(pk=request.wallet_id)
+        before = _control_snapshot(request)
+        entry = _post_standard_finance_correction(request, wallet, decided_by)
+
+    return _record_finance_action_approval(
+        request, wallet, entry, decided_by, before, treasury_entry=treasury_entry if prefunding_return else None,
+    )
+
+
+def _post_standard_finance_correction(request, wallet, decided_by):
+    from .models import FinanceActionRequest, WalletLedgerEntry
     if request.action_type == FinanceActionRequest.ActionType.REFUND:
         delta = request.amount
         entry_type = WalletLedgerEntry.EntryType.REFUND
@@ -613,7 +657,7 @@ def approve_finance_action_request(action_request, *, decided_by):
         entry_type = WalletLedgerEntry.EntryType.ADJUSTMENT
     if wallet.available_balance + wallet.credit_limit + delta < 0:
         raise ValidationError("This correction would exceed the wallet credit limit.")
-    entry = WalletLedgerEntry.objects.create(
+    return WalletLedgerEntry.objects.create(
         wallet=wallet, entry_type=entry_type, available_delta=delta,
         reserved_delta=Decimal("0.00"), currency=wallet.currency,
         financial_record=request.financial_record, related_entry=request.related_entry,
@@ -622,6 +666,11 @@ def approve_finance_action_request(action_request, *, decided_by):
         description=f"Approved {request.get_action_type_display().lower()}: {request.reason[:160]}",
         metadata={"finance_action_request_id": request.pk}, actor=decided_by,
     )
+
+
+def _record_finance_action_approval(request, wallet, entry, decided_by, before, *, treasury_entry):
+    from .models import FinanceActionRequest
+
     request.status = FinanceActionRequest.Status.APPROVED
     request.decided_by = decided_by
     request.decided_at = timezone.now()
@@ -642,10 +691,13 @@ def approve_finance_action_request(action_request, *, decided_by):
             status=EncounterAllocation.Status.REVERSED, reversed_at=timezone.now()
         )
         record.save(update_fields=["status", "financially_releasable", "exception_reason", "updated_at"])
+    metadata = {"ledger_entry_id": entry.pk}
+    if treasury_entry:
+        metadata["treasury_ledger_entry_id"] = treasury_entry.pk
     FinanceControlAudit.objects.create(
         action="finance_action_approved", actor=decided_by, wallet=wallet,
         financial_record=record, action_request=request, before_state=before,
-        after_state=_control_snapshot(request), metadata={"ledger_entry_id": entry.pk},
+        after_state=_control_snapshot(request), metadata=metadata,
     )
     return request
 
@@ -682,7 +734,8 @@ def reject_finance_action_request(action_request, *, decided_by, reason):
 def reconcile_finance_controls():
     """Return discrepancies without mutating financial data."""
     from payments.models import PaymentTransaction
-    from .models import OrganizationWallet, WalletReservation, SettlementBatch, SettlementItem
+    from .models import OrganizationWallet, WalletLedgerEntry, WalletReservation, SettlementBatch, SettlementItem
+    from .prefunding import CREDIT, PrefundingAttributionError, returnable_prefunding
 
     issues = []
     for wallet in OrganizationWallet.objects.all():
@@ -765,6 +818,21 @@ def reconcile_finance_controls():
             "code": "DIRECT_RECEIPT_MISSING_AUDIT", "financial_record_id": payment.financial_record_id,
             "payment_transaction_id": payment.pk,
         })
+    for credit in WalletLedgerEntry.objects.filter(
+        metadata__direction=CREDIT, metadata__sentinel_treasury_prefunding=True,
+    ).select_related("wallet", "related_entry", "related_entry__wallet__organization"):
+        try:
+            if not credit.related_entry_id:
+                raise PrefundingAttributionError("The original Treasury debit is missing.")
+            returnable_prefunding(credit, credit.wallet, credit.related_entry.wallet)
+        except PrefundingAttributionError:
+            issues.append({
+                "code": "PREFUNDING_OWNERSHIP_UNVERIFIED", "wallet_id": credit.wallet_id,
+                "prefunding_credit_entry_id": credit.pk,
+            })
+        except ValidationError:
+            # Open reservations block a return but are normal operating state.
+            continue
     return {"ok": not issues, "issue_count": len(issues), "issues": issues}
 
 
@@ -1243,6 +1311,7 @@ def _return_prefunded_capture_to_sentinel_treasury(*, reservation, capture_entry
     pool and each return is linked to both that credit and the capture in metadata.
     """
     from .models import WalletLedgerEntry
+    from .prefunding import remaining_prefunding
 
     remaining_capture = _money(amount)
     if remaining_capture <= 0:
@@ -1260,14 +1329,7 @@ def _return_prefunded_capture_to_sentinel_treasury(*, reservation, capture_entry
     for credit in prefunding_credits:
         if remaining_capture <= 0:
             break
-        prefunded_amount = _money(credit.available_delta)
-        already_returned = WalletLedgerEntry.objects.filter(
-            related_entry=credit,
-            entry_type=WalletLedgerEntry.EntryType.TRANSFER,
-            available_delta__gt=0,
-            metadata__direction="captured_prefunding_return",
-        ).aggregate(total=Sum("available_delta"))["total"] or Decimal("0.00")
-        pool_remaining = prefunded_amount - already_returned
+        pool_remaining = remaining_prefunding(credit)
         if pool_remaining <= 0:
             continue
         return_amount = min(remaining_capture, pool_remaining)

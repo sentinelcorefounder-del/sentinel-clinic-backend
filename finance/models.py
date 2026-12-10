@@ -1378,6 +1378,7 @@ class FinanceActionRequest(TimeStampedModel):
         REVERSAL = "reversal", "Reversal"
         ADJUSTMENT = "adjustment", "Adjustment"
         TREASURY_REVERSAL = "treasury_reversal", "Treasury reversal"
+        PREFUNDING_RETURN = "prefunding_return", "Unused Treasury prefunding return"
 
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"

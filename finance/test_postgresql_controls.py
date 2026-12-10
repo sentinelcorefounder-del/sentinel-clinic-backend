@@ -93,6 +93,29 @@ class PostgreSQLFinanceLocks(TransactionTestCase):
         self.assertCountEqual(results, ["ok", "business_rejection"])
         self.assertEqual(SettlementItem.objects.count(), 1)
 
+    def test_concurrent_unused_prefunding_returns_cannot_overdraw_pool(self):
+        from .models import FinanceActionRequest, OrganizationWallet
+        from .services import approve_finance_action_request, create_finance_action_request, prefund_wallet_from_sentinel_treasury
+
+        self.fund()
+        operating = OrganizationWallet.objects.create(organization=self.clinic, currency=self.wallet.currency)
+        _, credit = prefund_wallet_from_sentinel_treasury(
+            treasury_wallet=self.wallet, target_wallet=operating, amount="100", idempotency_key="race-prefund",
+        )
+        requests = [create_finance_action_request(
+            action_type=FinanceActionRequest.ActionType.PREFUNDING_RETURN, wallet=operating, related_entry=credit,
+            amount="80", reason="Synthetic competing return", external_reference=f"RACE-RETURN-{index}",
+            idempotency_key=f"race-return-{index}", requested_by=self.operator,
+        ) for index in range(2)]
+        outcomes = self.race([
+            lambda item=item: approve_finance_action_request(item, decided_by=self.approver)
+            for item in requests
+        ])
+        self.assertCountEqual(outcomes, ["ok", "business_rejection"])
+        self.assertEqual(operating.available_balance, 20)
+        self.assertEqual(self.wallet.available_balance, 24980)
+        self.assertEqual(credit.follow_up_entries.filter(metadata__direction="unused_prefunding_return").count(), 1)
+
     def test_direct_and_generic_capture_use_same_lock_order(self):
         self.fund()
         item = self.draft()

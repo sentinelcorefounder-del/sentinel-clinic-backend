@@ -345,6 +345,91 @@ class WalletEngineTests(FinanceEngineTests):
             ).count(), 1
         )
 
+    def test_controlled_unused_prefunding_returns_preserve_external_funds(self):
+        from finance.services import approve_finance_action_request, create_finance_action_request
+
+        roles = {}
+        for role in ("operator", "approver"):
+            actor = get_user_model().objects.create_user(username=f"prefunding-{role}")
+            actor.groups.add(Group.objects.get_or_create(name=f"finance_{role}")[0])
+            UserSecurityProfile.objects.update_or_create(user=actor, defaults={"is_internal_sentinel_staff": True})
+            roles[role] = actor
+        treasury_org = Organization.objects.create(
+            clinic_id="TREASURY-RETURN-TEST", name="Synthetic Treasury", organization_type="sentinel",
+            is_sentinel_treasury=True,
+        )
+        treasury = OrganizationWallet.objects.create(organization=treasury_org, currency="NGN")
+        top_up_wallet(treasury, Decimal("777140.00"), "return-treasury-seed")
+        top_up_wallet(self.wallet, Decimal("140.00"), "return-external-seed")
+        second = ScreeningEncounter.objects.create(
+            encounter_id="ENC-SECOND-PREFUND-CAPTURE", patient=self.encounter.patient,
+            encounter_date=self.encounter.encounter_date, originating_organization=self.organization,
+            source_type="hospital_referral", workflow_route="sentinel_managed", payment_responsibility="hospital",
+        )
+        second_record = price_encounter(second)
+        _, credit = prefund_wallet_from_sentinel_treasury(
+            treasury_wallet=treasury, target_wallet=self.wallet,
+            amount=Decimal("500000.00"), idempotency_key="return-first-pool",
+        )
+        def request(amount, key):
+            return create_finance_action_request(
+                wallet=self.wallet, related_entry=credit, action_type=FinanceActionRequest.ActionType.PREFUNDING_RETURN,
+                amount=amount, reason="Return unused synthetic Treasury prefunding", external_reference=key,
+                idempotency_key=key, requested_by=roles["operator"],
+            )
+
+        for index, record in enumerate([self.record, second_record]):
+            reserved = reserve_wallet_funds(self.wallet, record, Decimal("12500.00"), f"return-reserve-{index}")
+            with self.assertRaisesMessage(ValidationError, "Close outstanding reservations"):
+                request(Decimal("475000.00"), f"return-blocked-{index}")
+            capture_wallet_reservation(reserved, idempotency_key=f"return-capture-{index}")
+
+        with self.assertRaisesMessage(ValidationError, "exceeds verified unused"):
+            request(Decimal("475000.01"), "return-too-large")
+        client = APIClient()
+        client.force_authenticate(roles["operator"])
+        pools = client.get("/api/finance/action-requests/prefunding-pools/")
+        self.assertEqual(pools.status_code, 200)
+        self.assertEqual(pools.data[0]["available"], "475000.00")
+        action = request(Decimal("475000.00"), "return-remaining")
+        self.assertEqual(request(Decimal("475000.00"), "return-remaining").pk, action.pk)
+        self.assertEqual(self.wallet.available_balance, Decimal("475140.00"))
+        roles["operator"].groups.add(Group.objects.get(name="finance_approver"))
+        with self.assertRaisesMessage(ValidationError, "requester cannot approve"):
+            approve_finance_action_request(action, decided_by=roles["operator"])
+        posted = approve_finance_action_request(action, decided_by=roles["approver"])
+        self.assertEqual(approve_finance_action_request(action, decided_by=roles["approver"]).posted_entry_id, posted.posted_entry_id)
+        self.assertEqual(self.wallet.available_balance, Decimal("140.00"))
+        self.assertEqual(treasury.available_balance, Decimal("777140.00"))
+        with self.assertRaisesMessage(ValidationError, "exceeds verified unused"):
+            request(Decimal("0.01"), "return-exhausted-pool")
+        _, fresh = prefund_wallet_from_sentinel_treasury(
+            treasury_wallet=treasury, target_wallet=self.wallet,
+            amount=Decimal("500000.00"), idempotency_key="return-new-pool",
+        )
+        self.assertEqual(self.wallet.available_balance + treasury.available_balance, Decimal("777280.00"))
+        from finance.prefunding import remaining_prefunding
+
+        self.assertEqual(remaining_prefunding(credit), Decimal("0.00"))
+        self.assertEqual(remaining_prefunding(fresh), Decimal("500000.00"))
+        WalletLedgerEntry.objects.create(
+            wallet=self.wallet, currency="NGN", entry_type=WalletLedgerEntry.EntryType.ADJUSTMENT,
+            available_delta=Decimal("-5.00"), idempotency_key="return-unattributed-adjustment",
+        )
+        from finance.services import reconcile_finance_controls
+
+        issues = reconcile_finance_controls()["issues"]
+        self.assertIn({
+            "code": "PREFUNDING_OWNERSHIP_UNVERIFIED", "wallet_id": self.wallet.pk,
+            "prefunding_credit_entry_id": fresh.pk,
+        }, issues)
+        with self.assertRaisesMessage(ValidationError, "ownership cannot be verified"):
+            create_finance_action_request(
+                wallet=self.wallet, related_entry=fresh, action_type=FinanceActionRequest.ActionType.PREFUNDING_RETURN,
+                amount=Decimal("1.00"), reason="Blocked synthetic return", external_reference="unknown-source",
+                idempotency_key="return-blocked-unknown-source", requested_by=roles["operator"],
+            )
+
     def test_ordinary_wallet_capture_is_not_swept_to_treasury(self):
         treasury_org = Organization.objects.create(
             clinic_id="TREASURY-ORDINARY-001",

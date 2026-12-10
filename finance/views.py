@@ -1393,6 +1393,34 @@ class FinanceActionRequestViewSet(viewsets.ReadOnlyModelViewSet):
             role = IsInternalFinanceApprover
         return [IsAuthenticated(), role()]
 
+    @action(detail=False, methods=["get"], url_path="prefunding-pools")
+    def prefunding_pools(self, request):
+        from .prefunding import CREDIT, PrefundingAttributionError, returnable_prefunding
+
+        pools = WalletLedgerEntry.objects.filter(
+            metadata__direction=CREDIT, metadata__sentinel_treasury_prefunding=True,
+        ).select_related("wallet__organization", "related_entry__wallet__organization")
+        result = []
+        for credit in pools:
+            try:
+                if not credit.related_entry_id:
+                    raise PrefundingAttributionError("Original Treasury debit is missing.")
+                available = returnable_prefunding(credit, credit.wallet, credit.related_entry.wallet)
+                if available == 0:
+                    continue
+                blocker = ""
+            except DjangoValidationError as exc:
+                available = None
+                blocker = exc.messages[0]
+            result.append({
+                "id": credit.pk, "wallet": credit.wallet_id, "currency": credit.currency,
+                "organization": credit.wallet.organization.name, "reference": credit.reference,
+                "available": str(available) if available is not None else None, "blocker": blocker,
+            })
+        response = Response(result)
+        response["Cache-Control"] = "private, no-store"
+        return response
+
     def _reversal_transition(self, request, operation):
         from . import treasury_reversals
         item = self.get_object()
