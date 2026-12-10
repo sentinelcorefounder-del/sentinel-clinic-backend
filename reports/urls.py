@@ -1,4 +1,6 @@
 from django.urls import path
+from .structured_amendments import StructuredAmendmentView
+from .patient_redistribution import PatientRedistributionView
 from .delivery_views import (
     PatientDeliveryListCreateView,
     PatientDeliverySendView,
@@ -64,6 +66,8 @@ urlpatterns = [
     path("", StructuredReportListCreateView.as_view(), name="report-list-create"),
     path("<int:pk>/", StructuredReportDetailView.as_view(), name="report-detail"),
     path("<int:pk>/pdf/", StructuredReportPDFView.as_view(), name="report-pdf"),
+    path("<int:pk>/amendment/", StructuredAmendmentView.as_view(), name="structured-report-amendment"),
+    path("encounter/<int:encounter_id>/patient-redistribution/", PatientRedistributionView.as_view(), name="patient-redistribution"),
     path("eye-health/encounter/<int:encounter_id>/", EyeHealthScreeningReportView.as_view(), name="eye-health-report"),
     path("eye-health/<int:pk>/preview/", EyeHealthScreeningPreviewView.as_view(), name="eye-health-preview"),
     path("eye-health/<int:pk>/finalize/", EyeHealthScreeningFinalizeView.as_view(), name="eye-health-finalize"),

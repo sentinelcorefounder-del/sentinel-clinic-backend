@@ -40,6 +40,7 @@ from reports.clinical_integrity import (
     ops_report_authority,
 )
 from reports.release_control import is_report_released_to_hospital
+from reports.distribution import financial_clean_pdf_ready
 from users.models import UserSecurityProfile
 
 from .models import OpsAuditLog, OpsNotification, OpsPayment
@@ -975,8 +976,11 @@ class OpsDistributionQueueView(OpsOnlyMixin, APIView):
             or "awaiting_distribution"
         ).strip()
 
-        if status_filter and status_filter != "all":
-            queue = queue.filter(distribution_status=status_filter)
+        pending_redistribution = models.Q(hospital_released_version__isnull=False) & ~models.Q(hospital_released_version=models.F("issued_version"))
+        if status_filter == "awaiting_distribution":
+            queue = queue.filter(models.Q(distribution_status=status_filter) | pending_redistribution)
+        elif status_filter and status_filter != "all":
+            queue = queue.filter(distribution_status=status_filter).exclude(pending_redistribution)
 
         search = (request.query_params.get("search") or "").strip()
         if search:
@@ -1024,7 +1028,9 @@ class OpsDistributionQueueView(OpsOnlyMixin, APIView):
                 ),
                 "report_status": report.report_status,
                 "lock_version": report.lock_version,
-                "distribution_status": report.distribution_status,
+                "distribution_status": "awaiting_distribution" if (
+                    report.hospital_released_version_id and report.hospital_released_version_id != report.issued_version_id
+                ) else report.distribution_status,
                 "patient_delivery_required": report.patient_delivery_required,
                 "issued_at": report.issued_at,
                 "hospital_released_at": report.hospital_released_at,
@@ -1128,7 +1134,12 @@ class OpsReleaseReportToHospitalView(OpsOnlyMixin, APIView):
 
         referral = HospitalReferral.objects.select_for_update().get(pk=referral.pk)
 
-        if is_report_released_to_hospital(report, referral):
+        previous_release = report.hospital_released_version
+        previous_release_id = report.hospital_released_version_id
+        is_amendment = bool(report.issued_version and report.issued_version.clinical_snapshot.get("amendment_request_id"))
+        if is_report_released_to_hospital(report, referral) and (
+            previous_release_id is None or previous_release_id == report.issued_version_id
+        ):
             return Response({
                 "message": "Report was already released to this hospital.",
                 "report_id": report.report_id,
@@ -1141,10 +1152,12 @@ class OpsReleaseReportToHospitalView(OpsOnlyMixin, APIView):
         assert_expected(report, expected_version(request.data))
 
         try:
-            financial_record = capture_finance_for_hospital_publication(
-                report.encounter,
-                actor=request.user,
-            )
+            if is_amendment:
+                if not financial_clean_pdf_ready(report.encounter):
+                    raise ValidationError("The replacement requires existing financial clearance.")
+                financial_record = report.encounter.financial_record
+            else:
+                financial_record = capture_finance_for_hospital_publication(report.encounter, actor=request.user)
         except ValidationError as exc:
             messages = getattr(exc, "messages", None) or [str(exc)]
             return Response(
@@ -1160,11 +1173,13 @@ class OpsReleaseReportToHospitalView(OpsOnlyMixin, APIView):
         report.distribution_status = "released_to_hospital"
         report.hospital_released_at = now
         report.hospital_released_by = request.user
+        report.hospital_released_version = report.issued_version
         report.lock_version += 1
         report.save(update_fields=[
             "distribution_status",
             "hospital_released_at",
             "hospital_released_by",
+            "hospital_released_version",
             "lock_version",
             "updated_at",
         ])
@@ -1177,14 +1192,15 @@ class OpsReleaseReportToHospitalView(OpsOnlyMixin, APIView):
         ])
 
         from finance.services import recognize_service_partner_earning
-        recognize_service_partner_earning(financial_record, trigger_source="hospital_report_release")
+        if not is_amendment:
+            recognize_service_partner_earning(financial_record, trigger_source="hospital_report_release")
 
         event_once(
             report=report, event_type="released_to_hospital", actor=request.user,
-            from_status="issued", to_status="issued", source_version=report.issued_version,
+            from_status="issued", to_status="issued", source_version=previous_release or report.issued_version,
             target_version=report.issued_version, authority_used=authority,
             note=f"Report released by Sentinel to {referral.source_hospital.name}.",
-            idempotency_key=(request.data.get("idempotency_key") or f"release:{report.pk}")[:120],
+            idempotency_key=(f"amendment-release:{report.issued_version_id}" if is_amendment else (request.data.get("idempotency_key") or f"release:{report.pk}"))[:120],
         )
 
         create_audit_log(
@@ -1202,6 +1218,8 @@ class OpsReleaseReportToHospitalView(OpsOnlyMixin, APIView):
                 "hospital_id": referral.source_hospital_id,
                 "hospital_name": referral.source_hospital.name,
                 "financial_record_id": financial_record.id,
+                "previous_version_id": previous_release_id,
+                "report_version_id": report.issued_version_id,
             },
         )
 
@@ -1227,7 +1245,7 @@ class OpsReleaseReportToHospitalView(OpsOnlyMixin, APIView):
                 "has been released and is ready in the Hospital Portal."
             ),
             action_path=f"/hospital/reports/{report.id}",
-            deduplication_key=f"report:{report.pk}:released-to-hospital",
+            deduplication_key=f"report:{report.pk}:released-to-hospital:{report.issued_version_id}" if is_amendment else f"report:{report.pk}:released-to-hospital",
             level="success",
             entity_type="report",
             entity_id=report.pk,

@@ -55,6 +55,21 @@ def targeted_requires_amendment(report):
     )
 
 
+def structured_requires_amendment(report):
+    from ops.models import OpsAuditLog
+
+    issued = report.issued_version
+    if not issued:
+        return True
+    return bool(
+        issued.legacy_pdf_unbound or report.hospital_released_at or report.patient_delivered_at
+        or OpsAuditLog.objects.filter(action="clean_report_accessed").filter(
+            Q(entity_type="diabetic_report", entity_id=str(report.pk), metadata__report_version_id=issued.pk)
+            | Q(entity_type="combined_report_bundle", entity_id=str(report.encounter_id), metadata__diabetic_version_id=issued.pk)
+        ).exists()
+    )
+
+
 def has_amendment_review_authority(user):
     profile = getattr(user, "clinical_professional_profile", None)
     return bool(
@@ -94,13 +109,7 @@ def withdraw_amendment(*, amendment, actor, reason):
     )
 
 
-def record_amendment_baseline(amendment, report, serializer, actor, *, additional_fields=()):
-    baseline = {
-        name: getattr(report, name)
-        for name, field in serializer.fields.items()
-        if not field.read_only
-    }
-    baseline.update({name: getattr(report, name) for name in additional_fields})
+def record_amendment_baseline(amendment, actor, baseline):
     record_patient_event(
         patient=amendment.patient, event_key=f"{amendment.source_type}-amendment-opened:{amendment.pk}",
         category="report", event_type="report_amendment_opened", title="Report amendment draft opened",

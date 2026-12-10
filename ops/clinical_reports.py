@@ -358,6 +358,38 @@ class OpsTargetedAmendmentDecisionView(OpsAmendmentDecisionView):
         return report, version, version.editor_id if version else None
 
 
+class OpsDiabeticAmendmentDecisionView(OpsAmendmentDecisionView):
+    report_kind = "diabetic"
+
+    def get(self, request, identifier):
+        denied = _require_ops(request)
+        if denied:
+            return denied
+        report = get_object_or_404(
+            StructuredReport.objects.select_related("encounter", "issued_version", "amendment_candidate"),
+            pk=identifier,
+        )
+        amendment = amendment_requests("diabetic", report.pk, report.encounter, report.issued_version_id).select_related("actor").first() if report.issued_version_id else None
+        candidate = report.amendment_candidate
+        return Response({
+            "amendment_request": _amendment_summary(amendment, request.user, report.signed_by_id),
+            "amendment_candidate": {
+                "id": candidate.pk,
+                "can_review": bool(amendment and can_decide_amendment(request.user, amendment, report.signed_by_id) and candidate.editor_id != request.user.pk),
+            } if candidate else None,
+            "hospital_redistribution_required": bool(
+                report.hospital_released_version_id and report.hospital_released_version_id != report.issued_version_id
+            ),
+        })
+
+    def issued_report(self, identifier):
+        report = get_object_or_404(
+            StructuredReport.objects.select_for_update(of=("self",)).select_related("issued_version", "encounter"),
+            pk=identifier, report_status="issued",
+        )
+        return report, report.issued_version, report.signed_by_id
+
+
 class OpsAmendmentReleaseView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -500,3 +532,46 @@ class OpsTargetedAmendmentReleaseView(OpsAmendmentReleaseView):
                 },
             )
         return ["finalized_version", "signed_at", "signed_by", "issued_at", "issued_by", "lock_version", "review_status"]
+
+
+class OpsDiabeticAmendmentReleaseView(OpsAmendmentReleaseView):
+    report_kind = "diabetic"
+
+    def report_for_review(self, identifier, *, lock=False):
+        reports = StructuredReport.objects.select_related("encounter", "amendment_request", "amendment_candidate", "issued_version")
+        if lock:
+            reports = reports.select_for_update(of=("self",))
+        report = get_object_or_404(reports, pk=identifier, report_status="issued", issued_version__isnull=False)
+        return report, report.issued_version, report.signed_by_id
+
+    def candidate_signer(self, candidate):
+        return candidate.editor_id
+
+    def promote(self, report, candidate, reviewer):
+        previous = report.issued_version_id
+        if report.hospital_released_at and not report.hospital_released_version_id:
+            report.hospital_released_version_id = previous
+        profile = candidate.clinical_snapshot["amendment_signer"]
+        report.issued_version = candidate
+        report.signed_at = parse_datetime(candidate.clinical_snapshot["signed_at"])
+        report.signed_by_id = candidate.editor_id
+        report.signer_name = profile["signature_name"]
+        report.signer_role = profile["professional_role"]
+        report.signer_registration_number = profile["registration_number"]
+        report.issued_at = timezone.now()
+        report.issued_by = reviewer
+        report.lock_version += 1
+        if report.patient_delivered_at:
+            report.patient_delivery_required = True
+            record_patient_event(
+                patient=report.patient, event_key=f"diabetic-redistribution-required:{candidate.pk}",
+                category="report", event_type="diabetic_redistribution_required",
+                title="Patient delivery of amended diabetic report required",
+                source_type="diabetic_report", source_id=report.pk, encounter_id=report.encounter.encounter_id,
+                actor=reviewer, organization=report.patient.assigned_clinic, visibility="clinic_ops",
+                metadata={"version_id": candidate.pk, "previous_version_id": previous},
+            )
+        return [
+            "issued_version", "hospital_released_version", "signed_at", "signed_by", "signer_name", "signer_role",
+            "signer_registration_number", "issued_at", "issued_by", "lock_version", "patient_delivery_required",
+        ]

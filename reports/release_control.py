@@ -7,6 +7,15 @@ and the matching referral readiness set by Sentinel Ops.
 from django.db.models import Q
 
 
+def hospital_report_value(report, field):
+    version = report.hospital_released_version or report.issued_version
+    if version and field in version.clinical_snapshot:
+        return version.clinical_snapshot[field]
+    if field == "issued_at" and version and version.pk != report.issued_version_id:
+        return report.hospital_released_at or report.issued_at
+    return getattr(report, field)
+
+
 def is_report_released_to_hospital(report, referral) -> bool:
     return bool(
         report

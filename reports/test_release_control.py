@@ -603,6 +603,83 @@ class ReleaseControlTestCase(TestCase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(hashlib.sha256(response.content).hexdigest(), artifact_map[audience]["sha256"])
 
+    def test_diabetic_amendment_uses_independent_review_and_keeps_previous_hospital_version_until_redistribution(self):
+        import hashlib
+        from django.utils import timezone
+
+        report = self.create_report()
+        self.assertEqual(self.submit(report).status_code, 200)
+        self.assertEqual(self.issue(report).status_code, 200)
+        self.assertEqual(self.release(report).status_code, 200)
+        report.refresh_from_db()
+        original = report.issued_version
+        StructuredReport.objects.filter(pk=report.pk).update(patient_delivered_at=timezone.now())
+        amendment_url = f"/api/reports/{report.pk}/amendment/"
+        self.client.force_authenticate(self.clinic_user)
+        requested = self.client.post(amendment_url, {
+            "action": "request", "expected_version": report.lock_version, "reason": "Review released advice",
+        }, format="json")
+        self.assertEqual(requested.status_code, 202, requested.data)
+        reviewer = self.make_user("diabetic-amendment-reviewer", "ops_admin", None)
+        reviewer.groups.add(Group.objects.get_or_create(name="reviewer")[0])
+        UserSecurityProfile.objects.create(user=reviewer, is_internal_sentinel_staff=True)
+        ClinicalProfessionalProfile.objects.create(
+            user=reviewer, display_name="Synthetic reviewer", professional_role="Optometrist",
+            registration_number="OD-AMEND", is_verified=True,
+        )
+        review_client = APIClient()
+        review_client.force_authenticate(reviewer)
+        decision_url = f"/api/ops/clinical-reports/diabetic/{report.pk}/amendment-decision/"
+        approval = review_client.post(decision_url, {
+            "amendment_request_id": requested.data["amendment_request_id"], "expected_version": original.pk,
+            "decision": "approved", "reason": "Independent review supports the amendment",
+        }, format="json")
+        self.assertEqual(approval.status_code, 200, approval.data)
+        opened = self.client.post(amendment_url, {"action": "open", "expected_version": report.lock_version}, format="json")
+        self.assertEqual(opened.status_code, 200, opened.data)
+        saved = self.client.patch(f"/api/reports/{report.pk}/", {
+            "expected_version": opened.data["lock_version"], "recommendation": "Corrected synthetic diabetic advice",
+        }, format="json")
+        self.assertEqual(saved.status_code, 200, saved.data)
+        pdf_url = f"/api/reports/{report.pk}/pdf/"
+        sign_data = {"action": "sign", "signoff_confirmed": True, "expected_version": saved.data["lock_version"]}
+        self.assertEqual(self.client.post(amendment_url, sign_data, format="json").status_code, 400)
+        self.assertEqual(self.client.get(pdf_url, {"preview": "1"}).status_code, 200)
+        signed = self.client.post(amendment_url, sign_data, format="json")
+        self.assertEqual(signed.status_code, 200, signed.data)
+        candidate_id = signed.data["amendment_candidate"]
+        self.assertEqual(signed.data["issued_version"], original.pk)
+        review_url = f"/api/ops/clinical-reports/diabetic/{report.pk}/amendment-release/"
+        review = {"candidate_version": candidate_id, "decision": "issue", "reason": "Reviewed the corrected signed PDF"}
+        self.assertEqual(review_client.post(review_url, review, format="json").status_code, 409)
+        self.assertEqual(review_client.get(review_url, {"candidate_version": candidate_id}).status_code, 200)
+        promoted = review_client.post(review_url, review, format="json")
+        self.assertEqual(promoted.status_code, 200, promoted.data)
+        report.refresh_from_db()
+        self.assertTrue(report.patient_delivery_required)
+        self.assertEqual(report.hospital_released_version_id, original.pk)
+        self.client.force_authenticate(self.hospital_user)
+        self.assertEqual(hashlib.sha256(self.client.get(pdf_url).content).hexdigest(), original.pdf_checksum_sha256)
+        with patch("ops.views.capture_finance_for_hospital_publication") as capture:
+            self.assertEqual(self.release(report).status_code, 200)
+            capture.assert_not_called()
+        self.client.force_authenticate(self.hospital_user)
+        self.assertEqual(hashlib.sha256(self.client.get(pdf_url).content).hexdigest(), report.issued_version.pdf_checksum_sha256)
+        delivery_url = f"/api/reports/encounter/{report.encounter_id}/patient-redistribution/"
+        delivery = {
+            "pathway": "diabetic", "versions": {"diabetic": candidate_id}, "channel": "in_person",
+            "recipient_confirmed": True, "consent_confirmed": True,
+        }
+        self.assertEqual(self.client.post(delivery_url, delivery, format="json").status_code, 403)
+        self.client.force_authenticate(self.clinic_user)
+        stale = self.client.post(delivery_url, {**delivery, "versions": {"diabetic": original.pk}}, format="json")
+        self.assertEqual(stale.status_code, 409, stale.data)
+        recorded = self.client.post(delivery_url, delivery, format="json")
+        self.assertEqual(recorded.status_code, 200, recorded.data)
+        self.assertEqual(self.client.post(delivery_url, delivery, format="json").data, recorded.data)
+        report.refresh_from_db()
+        self.assertFalse(report.patient_delivery_required)
+
     def test_legacy_ops_routes_delegate_to_canonical_transitions(self):
         report = self.create_report()
         self.submit(report)

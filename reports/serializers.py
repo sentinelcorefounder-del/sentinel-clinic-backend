@@ -212,6 +212,8 @@ class StructuredReportSerializer(serializers.ModelSerializer):
             "selected_ocular_investigation_ids",
             "attachment_captions",
             "structured_findings",
+            "amendment_request",
+            "amendment_candidate",
             "report_status",
             "notes",
             "submitted_to_ops_at",
@@ -257,6 +259,8 @@ class StructuredReportSerializer(serializers.ModelSerializer):
         read_only_fields = [
             "report_id",
             "report_status",
+            "amendment_request",
+            "amendment_candidate",
             "submitted_to_ops_at",
             "submitted_to_ops_by",
             "submitted_to_ops_by_display",

@@ -3,7 +3,7 @@
 from finance.models import EncounterFinancialRecord
 
 
-def audit_clean_pdf_access(*, actor, report_kind, report_id, version_id, audience, context):
+def audit_clean_pdf_access(*, actor, report_kind, report_id, version_id, audience, context, diabetic_version_id=None):
     from common.tenant import get_user_organization
     from ops.models import OpsAuditLog
     organization = get_user_organization(actor)
@@ -19,6 +19,7 @@ def audit_clean_pdf_access(*, actor, report_kind, report_id, version_id, audienc
             "report_version_id": version_id,
             "audience": audience,
             "access_context": context,
+            **({"diabetic_version_id": diabetic_version_id} if diabetic_version_id is not None else {}),
         },
     )
 

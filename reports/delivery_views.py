@@ -73,6 +73,8 @@ class PatientDeliveryListCreateView(APIView):
                 {"detail": "Clean report delivery is unavailable until completion and the applicable financial gate pass."},
                 status=status.HTTP_402_PAYMENT_REQUIRED,
             )
+        if report.issued_version and report.issued_version.clinical_snapshot.get("amendment_request_id"):
+            return Response({"detail": "Record confirmed version-linked redistribution from the clinical report workspace."}, status=409)
 
         if not _user_is_ops(request.user):
             org = get_user_organization(request.user)
@@ -143,6 +145,8 @@ class PatientDeliverySendView(APIView):
                 {"detail": "Clean report delivery is unavailable until completion and the applicable financial gate pass."},
                 status=status.HTTP_402_PAYMENT_REQUIRED,
             )
+        if delivery.report.issued_version and delivery.report.issued_version.clinical_snapshot.get("amendment_request_id"):
+            return Response({"detail": "Record confirmed version-linked redistribution from the clinical report workspace."}, status=409)
 
         if not _user_is_ops(request.user):
             org = get_user_organization(request.user)

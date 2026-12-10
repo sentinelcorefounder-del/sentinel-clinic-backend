@@ -341,6 +341,8 @@ class StructuredReportRulesMixin:
             "returned_to_clinic",
             "ops_rejected",
         }
+        if report.amendment_request_id and not report.amendment_candidate_id and report.report_status == "issued":
+            return
         if report.report_status not in editable_statuses:
             raise PermissionDenied(
                 f"This report cannot be edited while its status is {report.report_status}. "
@@ -527,6 +529,12 @@ class StructuredReportDetailView(
                 report, data=self._serializer_data(request.data), partial=partial
             )
             serializer.is_valid(raise_exception=True)
+            if report.amendment_request_id:
+                data = serializer.validated_data
+                if any(data.get(field) != getattr(report, field) for field in ("encounter", "patient") if field in data):
+                    raise PermissionDenied("Amendments retain the original patient and encounter.")
+                for field in set(data) - set(CLINICAL_FIELDS):
+                    data.pop(field)
             self._validate_report_prerequisites(serializer, report.patient, report.encounter)
             self._apply_encounter_va_defaults(serializer, report.encounter)
             responsibility = ReportClinicalResponsibility.objects.filter(report=report).first()
@@ -917,10 +925,11 @@ def reject_report_by_ops(request, pk):
 class StructuredReportPDFView(APIView):
     permission_classes = [IsAuthenticated, CanManageReports]
 
+    @transaction.atomic
     def get(self, request, pk):
         from .pdf_renderer import ReportPDFRenderer, normalise_report_format
 
-        queryset = StructuredReport.objects.select_related(
+        queryset = StructuredReport.objects.select_for_update(of=("self",)).select_related(
             "patient",
             "patient__assigned_clinic",
             "encounter",
@@ -941,7 +950,8 @@ class StructuredReportPDFView(APIView):
         attest_preview = request.query_params.get("preview") == "1"
         if attest_preview:
             require_responsible_clinician(user, report, lock=False)
-            if report.report_status not in {"draft", "under_review", "returned_to_clinic", "ops_rejected"}:
+            amendment_draft = report.amendment_request_id and not report.amendment_candidate_id
+            if report.report_status not in {"draft", "under_review", "returned_to_clinic", "ops_rejected"} and not amendment_draft:
                 return Response({"detail": "Only editable reports can be previewed for signing."}, status=409)
         if not user.is_superuser:
             user_groups = set(user.groups.values_list("name", flat=True))
@@ -1010,11 +1020,40 @@ class StructuredReportPDFView(APIView):
         hospital_referral = None
         if org and getattr(org, "organization_type", "") == "hospital":
             hospital_referral = report.hospital_referrals.filter(source_hospital=org).first()
+            issued_version = report.hospital_released_version or issued_version
         clean_ready = structured_clean_pdf_ready(
             report, hospital_referral=hospital_referral
         )
         if report_format == "ops" and not has_internal_ops_authority(user):
             report_format = "clinician"
+        superseded = request.query_params.get("superseded_version")
+        if superseded is not None:
+            from rest_framework import serializers
+
+            require_responsible_clinician(user, report, lock=False)
+            if not report.issued_version_id or not clean_ready:
+                return Response({"detail": "Superseded reports require current release clearance."}, status=409)
+            source_id = serializers.IntegerField(min_value=1).run_validation(superseded)
+            source = get_object_or_404(
+                report.versions.exclude(pdf_object_key=""), pk=source_id,
+                version_number__lt=report.issued_version.version_number,
+            )
+            if source.clinical_snapshot.get("amendment_request_id") and not PatientTimelineEvent.objects.filter(
+                event_key=f"diabetic-amendment-candidate:{source.pk}", metadata__decision="issued",
+            ).exists():
+                raise Http404("Issued historical version not found.")
+            try:
+                pdf_bytes = issued_structured_pdf(source, report_format)
+            except DjangoValidationError as exc:
+                return Response({"detail": exc.messages}, status=409)
+            audit_clean_pdf_access(
+                actor=user, report_kind="diabetic_report", report_id=report.pk,
+                version_id=source.pk, audience=report_format, context="superseded_clinical_audit",
+            )
+            response = HttpResponse(pdf_bytes, content_type="application/pdf")
+            response["Content-Disposition"] = f'inline; filename="{report.report_id}-v{source.version_number}-superseded.pdf"'
+            response["Cache-Control"] = "private, no-store"
+            return response
         legacy_render = bool(
             clean_ready and issued_version and issued_version.legacy_pdf_unbound
             and not issued_version.pdf_object_key and report_format != "patient"
@@ -1033,6 +1072,7 @@ class StructuredReportPDFView(APIView):
             )
             response = HttpResponse(pdf_bytes, content_type="application/pdf")
             response["Content-Disposition"] = f'inline; filename="{report.report_id}-issued.pdf"'
+            response["Cache-Control"] = "private, no-store"
             return response
 
         pdf_bytes = ReportPDFRenderer(
@@ -1193,10 +1233,12 @@ class EyeHealthScreeningCorrectionView(APIView):
             if not version.audience_artifacts:
                 return Response({"detail": "The original signed artifacts must be bound before an amendment can open."}, status=409)
             if not report.amendment_request_id:
-                record_amendment_baseline(
-                    amendment, report, EyeHealthScreeningReportSerializer(report), request.user,
-                    additional_fields=("generated_suggestion",),
-                )
+                baseline = {
+                    name: getattr(report, name)
+                    for name, field in EyeHealthScreeningReportSerializer(report).fields.items()
+                    if not field.read_only or name == "generated_suggestion"
+                }
+                record_amendment_baseline(amendment, request.user, baseline)
                 report.amendment_request = amendment
                 report.preview_checksum = ""
                 report.previewed_at = None
@@ -1558,7 +1600,9 @@ class CombinedScreeningBundleView(APIView):
         audience = str(request.query_params.get("report_format") or "patient").lower()
         if audience not in {"patient", "clinician"}:
             return Response({"detail": "Report format must be patient or clinician."}, status=400)
-        diabetic = getattr(encounter, "structured_report", None)
+        diabetic = StructuredReport.objects.select_for_update(of=("self",)).select_related(
+            "issued_version", "hospital_released_version",
+        ).filter(encounter=encounter).first()
         screening = EyeHealthScreeningReport.objects.select_for_update(of=("self",)).select_related(
             "finalized_version", "hospital_released_version",
         ).filter(encounter=encounter).first()
@@ -1597,7 +1641,8 @@ class CombinedScreeningBundleView(APIView):
             screening_version = screening.finalized_version
         writer = PdfWriter()
         try:
-            diabetic_content = issued_structured_pdf(diabetic.issued_version, audience)
+            diabetic_version = (diabetic.hospital_released_version or diabetic.issued_version) if is_hospital else diabetic.issued_version
+            diabetic_content = issued_structured_pdf(diabetic_version, audience)
             targeted_content = issued_screening_pdf(screening_version, audience)
         except DjangoValidationError as exc:
             return Response({"detail": exc.messages}, status=409)
@@ -1608,6 +1653,7 @@ class CombinedScreeningBundleView(APIView):
             actor=request.user, report_kind="combined_report_bundle", report_id=encounter.pk,
             version_id=screening_version.pk, audience=audience,
             context="hospital" if is_hospital else "internal",
+            diabetic_version_id=diabetic_version.pk,
         )
         output = BytesIO()
         writer.write(output)

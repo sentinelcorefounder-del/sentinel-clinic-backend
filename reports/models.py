@@ -12,6 +12,10 @@ def generate_report_id():
 
 
 class StructuredReport(models.Model):
+    amendment_request = models.ForeignKey("audit.PatientTimelineEvent", null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    amendment_candidate = models.ForeignKey("StructuredReportVersion", null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    hospital_released_version = models.ForeignKey("StructuredReportVersion", null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+
     REPORT_OWNER_CHOICES = [("clinic", "Clinic"), ("sentinel", "Sentinel")]
     REPORT_STATUS_CHOICES = [
         ("draft", "Draft"),
