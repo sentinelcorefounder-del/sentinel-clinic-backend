@@ -23,7 +23,7 @@ from common.tenant import get_user_organization
 from organizations.models import OrganizationProfile
 from organizations.services.branches import accessible_branch_ids
 from uploads.models import ImageUpload
-from .amendments import targeted_requires_amendment
+from .amendments import amendment_decision, amendment_requests, request_formal_amendment, targeted_requires_amendment, withdraw_amendment
 from .models import (
     EyeHealthScreeningReport, HistoricalReportDocument, ReportClinicalResponsibility,
     StructuredReport, ReportStatusEvent,
@@ -1185,6 +1185,30 @@ class EyeHealthScreeningCorrectionView(APIView):
             return Response(EyeHealthScreeningReportSerializer(report, context={"request": request}).data)
         if report.status != report.Status.FINALIZED or not report.finalized_version:
             return Response({"detail": "Only a finalized report can enter correction."}, status=409)
+        if request.data.get("request_amendment") is True or request.data.get("withdraw_amendment") is True:
+            from rest_framework import serializers
+
+            revision = serializers.IntegerField(min_value=0).run_validation(request.data.get("expected_version"))
+            if revision != report.lock_version:
+                return Response({"detail": "The saved report changed. Reload before requesting an amendment."}, status=409)
+            if len(reason) > 1000 or not targeted_requires_amendment(report):
+                return Response({"detail": "An eligible issued version and a reason of at most 1000 characters are required."}, status=400)
+            version = report.finalized_version
+            if request.data.get("withdraw_amendment") is True:
+                request_id = serializers.IntegerField(min_value=1).run_validation(request.data.get("amendment_request_id"))
+                amendment = get_object_or_404(amendment_requests("targeted", report.pk, report.encounter, version.pk), pk=request_id)
+                decision = amendment_decision(amendment)
+                if decision and decision.metadata["decision"] == "rejected":
+                    return Response({"detail": "This amendment request was rejected."}, status=409)
+                withdrawal = withdraw_amendment(amendment=amendment, actor=request.user, reason=reason)
+                if withdrawal.metadata["reason"] != reason:
+                    return Response({"detail": "A different withdrawal is already recorded."}, status=409)
+                return Response({"amendment_request_id": amendment.pk, "status": "withdrawn"})
+            amendment = request_formal_amendment(
+                report_kind="targeted", report_id=report.pk, encounter=report.encounter, version=version,
+                actor=request.user, reason=reason,
+            )
+            return Response({"amendment_request_id": amendment.pk}, status=202)
         if targeted_requires_amendment(report):
             return Response({"detail": "This report requires formal clinical amendment review."}, status=409)
         report.status = report.Status.DRAFT

@@ -327,6 +327,33 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         self.assertEqual(correction.status_code, 409, correction.data)
         report.refresh_from_db()
         self.assertEqual(report.status, report.Status.FINALIZED)
+        correction_url = f"/api/reports/eye-health/{report.pk}/correction/"
+        request_payload = {
+            "expected_version": report.lock_version, "request_amendment": True,
+            "reason": "Review the already accessed targeted report",
+        }
+        requested = self.client.post(correction_url, request_payload, format="json")
+        self.assertEqual(requested.status_code, 202, requested.data)
+        self.assertEqual(self.client.post(correction_url, request_payload, format="json").data, requested.data)
+        decision_url = f"/api/ops/clinical-reports/eye-health/{report.pk}/amendment-decision/"
+        decision = {
+            "expected_version": report.finalized_version_id, "decision": "approved", "reason": "Independent clinical review",
+            "amendment_request_id": requested.data["amendment_request_id"],
+        }
+        reviewer = self.make_user("targeted-amendment-reviewer", {"sentinel_ops", "reviewer"}, profile=True)
+        UserSecurityProfile.objects.create(user=reviewer, is_internal_sentinel_staff=True)
+        reviewer_client = APIClient()
+        reviewer_client.force_authenticate(reviewer)
+        accepted = reviewer_client.post(decision_url, decision, format="json")
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        withdrawn = self.client.post(correction_url, {
+            "expected_version": report.lock_version, "withdraw_amendment": True,
+            "amendment_request_id": requested.data["amendment_request_id"], "reason": "Request withdrawn before drafting",
+        }, format="json")
+        self.assertEqual(withdrawn.status_code, 200, withdrawn.data)
+        self.assertEqual(reviewer_client.post(decision_url, decision, format="json").status_code, 409)
+        report.refresh_from_db()
+        self.assertEqual(report.finalized_version_id, decision["expected_version"])
 
     def test_standard_ready_for_release_record_still_requires_capture_for_clean_pdf(self):
         report = self.preview_and_finalize(self.save_draft())

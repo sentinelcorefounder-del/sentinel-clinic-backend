@@ -1106,6 +1106,37 @@ class OcularDiagnosticWorkflowTests(TestCase):
         self.assertEqual(self.client.get(url, {"superseded_version": returned_id}).status_code, 404)
         self.assertEqual(WalletLedgerEntry.objects.count(), ledger_count)
         self.assertEqual(EncounterFinancialRecord.objects.get(encounter=encounter).captured_at, capture_at)
+        next_request = self.client.post(correction_url, {
+            "expected_version": candidate_id, "reason": "Review a second amendment", "request_amendment": True,
+        }, format="json")
+        self.assertEqual(next_request.status_code, 202, next_request.data)
+        next_request_id = next_request.data["amendment_request_id"]
+        decision = other_session.post(decision_url, {
+            **decision_data, "expected_version": candidate_id, "amendment_request_id": next_request_id,
+        }, format="json")
+        self.assertEqual(decision.status_code, 200, decision.data)
+        opened_again = self.client.post(correction_url, {
+            "expected_version": candidate_id, "open_approved_amendment": True,
+        }, format="json")
+        self.assertEqual(opened_again.status_code, 200, opened_again.data)
+        edited = self.client.patch(sign_url, {
+            "expected_updated_at": opened_again.data["updated_at"],
+            "management_plan": "Abandoned amendment edit",
+        }, format="json")
+        self.assertEqual(edited.status_code, 200, edited.data)
+        withdrawal = {
+            "expected_version": candidate_id, "withdraw_amendment": True,
+            "amendment_request_id": next_request_id, "reason": "The proposed amendment is no longer needed",
+        }
+        withdrawn = self.client.post(correction_url, withdrawal, format="json")
+        self.assertEqual(withdrawn.status_code, 200, withdrawn.data)
+        self.assertIsNone(withdrawn.data["amendment_request"])
+        self.assertEqual(withdrawn.data["management_plan"], assessment.current_version.clinical_snapshot["management_plan"])
+        self.assertEqual(self.client.post(correction_url, withdrawal, format="json").status_code, 200)
+        self.assertEqual(self.client.post(correction_url, {
+            "expected_version": candidate_id, "open_approved_amendment": True,
+        }, format="json").status_code, 409)
+        self.assertEqual(hashlib.sha256(self.client.get(url).content).hexdigest(), assessment.current_version.audience_artifacts["clinician"]["sha256"])
 
     def test_ocular_pdf_is_clinic_branded_and_excludes_ai_output(self):
         self.clinic.report_footer_note = "Independent clinical eye report."

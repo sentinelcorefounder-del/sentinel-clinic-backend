@@ -13,7 +13,8 @@ from audit.services import record_patient_event
 from encounters.models import OcularDiagnosticAssessment
 from encounters.serializers import OcularDiagnosticAssessmentSerializer
 from reports.amendments import (
-    amendment_decision, can_decide_amendment, has_amendment_review_authority, record_amendment_decision,
+    amendment_decision, amendment_requests, amendment_withdrawal, can_decide_amendment,
+    has_amendment_review_authority, record_amendment_decision,
 )
 from reports.models import EyeHealthScreeningReport, HistoricalReportDocument, StructuredReport
 from reports.distribution import financial_clean_pdf_ready
@@ -36,6 +37,25 @@ def _patient_name(patient):
 
 def _referral(encounter):
     return getattr(encounter, "hospital_referral", None)
+
+
+def _amendment_summary(amendment, user, signer_id):
+    if not amendment:
+        return None
+    decision = amendment_decision(amendment)
+    withdrawal = amendment_withdrawal(amendment)
+    outcome = withdrawal or decision
+    return {
+        "id": amendment.pk,
+        "version": amendment.metadata["version"],
+        "version_id": amendment.metadata["version_id"],
+        "reason": amendment.metadata["reason"],
+        "requested_at": amendment.occurred_at,
+        "requested_by": (amendment.actor.get_full_name() or amendment.actor.get_username()) if amendment.actor else "",
+        "decision": "withdrawn" if withdrawal else decision.metadata["decision"] if decision else None,
+        "decision_reason": outcome.metadata["reason"] if outcome else None,
+        "can_decide": not outcome and can_decide_amendment(user, amendment, signer_id),
+    }
 
 
 def _row(kind, object_id, encounter, status_value, submitted_at, signer_snapshot=None):
@@ -199,10 +219,13 @@ class OpsEyeHealthReportDetailView(APIView):
             return Response({"detail": "Targeted screening report not found."}, status=404)
         encounter = report.encounter
         referral = _referral(encounter)
+        version = report.finalized_version
+        amendment = amendment_requests("targeted", report.pk, encounter, version.pk).select_related("actor").first() if version else None
         return Response({
             "report": EyeHealthScreeningReportSerializer(report, context={"request": request}).data,
             "signed_snapshot": report.finalized_version.clinical_snapshot if report.finalized_version_id else {},
             "signed_clinician": report.finalized_version.clinician_snapshot if report.finalized_version_id else {},
+            "amendment_request": _amendment_summary(amendment, request.user, version.editor_id if version else None),
             "context": {
                 "encounter_id": encounter.id,
                 "encounter_reference": encounter.encounter_id,
@@ -239,7 +262,6 @@ class OpsOcularReportDetailView(APIView):
             source_type="ocular_report", source_id=str(assessment.pk),
             metadata__version_id=assessment.current_version_id,
         ).select_related("actor").first() if assessment.current_version_id else None
-        decision = amendment_decision(amendment) if amendment else None
         return Response({
             "assessment": OcularDiagnosticAssessmentSerializer(assessment, context={"request": request}).data,
             "signed_snapshot": signed_snapshot,
@@ -254,17 +276,7 @@ class OpsOcularReportDetailView(APIView):
                     and request.user.pk != assessment.amendment_candidate.signed_by_id
                 ),
             } if assessment.amendment_candidate_id else None,
-            "amendment_request": {
-                "id": amendment.pk,
-                "version": amendment.metadata["version"],
-                "version_id": assessment.current_version_id,
-                "reason": amendment.metadata["reason"],
-                "requested_at": amendment.occurred_at,
-                "requested_by": (amendment.actor.get_full_name() or amendment.actor.get_username()) if amendment.actor else "",
-                "decision": decision.metadata["decision"] if decision else None,
-                "decision_reason": decision.metadata["reason"] if decision else None,
-                "can_decide": not decision and can_decide_amendment(request.user, amendment, assessment.current_version.signed_by_id),
-            } if amendment else None,
+            "amendment_request": _amendment_summary(amendment, request.user, assessment.current_version.signed_by_id if assessment.current_version_id else None),
             "context": {
                 "encounter_id": encounter.id,
                 "encounter_reference": encounter.encounter_id,
@@ -277,11 +289,11 @@ class OpsOcularReportDetailView(APIView):
         })
 
 
-class OpsOcularAmendmentDecisionView(APIView):
+class OpsAmendmentDecisionView(APIView):
     permission_classes = [IsAuthenticated]
 
     @transaction.atomic
-    def post(self, request, encounter_id):
+    def post(self, request, identifier):
         if not has_amendment_review_authority(request.user):
             raise PermissionDenied("Verified clinical reviewer authority is required.")
         inputs = serializers.Serializer(data=request.data)
@@ -291,24 +303,45 @@ class OpsOcularAmendmentDecisionView(APIView):
         inputs.fields["reason"] = serializers.CharField(max_length=1000)
         inputs.is_valid(raise_exception=True)
         data = inputs.validated_data
-        assessment = get_object_or_404(
-            OcularDiagnosticAssessment.objects.select_for_update(of=("self",)).select_related("current_version", "encounter"),
-            encounter_id=encounter_id,
-        )
-        if assessment.report_status != "issued" or assessment.current_version_id != data["expected_version"]:
+        report, version, signer_id = self.issued_report(identifier)
+        if not version or version.pk != data["expected_version"]:
             return Response({"detail": "The issued report version changed. Reload before review."}, status=409)
         amendment = get_object_or_404(
-            PatientTimelineEvent, pk=data["amendment_request_id"], patient_id=assessment.encounter.patient_id,
-            event_type="ocular_amendment_requested", source_type="ocular_report", source_id=str(assessment.pk),
-            metadata__version_id=assessment.current_version_id,
+            amendment_requests(self.report_kind, report.pk, report.encounter, version.pk), pk=data["amendment_request_id"],
         )
+        if amendment_withdrawal(amendment):
+            return Response({"detail": "This amendment has been withdrawn."}, status=409)
         event = record_amendment_decision(
-            amendment=amendment, reviewer=request.user, original_signer_id=assessment.current_version.signed_by_id,
+            amendment=amendment, reviewer=request.user, original_signer_id=signer_id,
             decision=data["decision"], reason=data["reason"],
         )
         if (event.actor_id, event.metadata["decision"], event.metadata["reason"]) != (request.user.pk, data["decision"], data["reason"]):
             return Response({"detail": "This request already has a recorded decision."}, status=409)
         return Response({"decision_id": event.pk, "decision": event.metadata["decision"]})
+
+
+class OpsOcularAmendmentDecisionView(OpsAmendmentDecisionView):
+    report_kind = "ocular"
+
+    def issued_report(self, identifier):
+        assessment = get_object_or_404(
+            OcularDiagnosticAssessment.objects.select_for_update(of=("self",)).select_related("current_version", "encounter"),
+            encounter_id=identifier,
+        )
+        version = assessment.current_version if assessment.report_status == "issued" else None
+        return assessment, version, version.signed_by_id if version else None
+
+
+class OpsTargetedAmendmentDecisionView(OpsAmendmentDecisionView):
+    report_kind = "targeted"
+
+    def issued_report(self, identifier):
+        report = get_object_or_404(
+            EyeHealthScreeningReport.objects.select_for_update(of=("self",)).select_related("finalized_version", "encounter"),
+            pk=identifier,
+        )
+        version = report.finalized_version if report.status == report.Status.FINALIZED else None
+        return report, version, version.editor_id if version else None
 
 
 class OpsOcularAmendmentReleaseView(APIView):

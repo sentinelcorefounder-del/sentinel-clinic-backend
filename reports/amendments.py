@@ -1,10 +1,43 @@
 from django.db.models import Q
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import APIException, PermissionDenied
 
 from audit.models import PatientTimelineEvent
 from audit.services import record_patient_event
 from .clinical_integrity import verified_profile_credentials
 from .permissions import has_internal_ops_authority
+
+
+class AmendmentConflict(APIException):
+    status_code = 409
+    default_detail = "An amendment request already exists for this version."
+
+
+def amendment_requests(report_kind, report_id, encounter, version_id):
+    return PatientTimelineEvent.objects.filter(
+        patient_id=encounter.patient_id, event_type=f"{report_kind}_amendment_requested",
+        source_type=f"{report_kind}_report", source_id=str(report_id), metadata__version_id=version_id,
+    )
+
+
+def request_formal_amendment(*, report_kind, report_id, encounter, version, actor, reason):
+    previous = amendment_requests(report_kind, report_id, encounter, version.pk).first()
+    decision = amendment_decision(previous) if previous else None
+    terminal = previous and (
+        amendment_withdrawal(previous) or (decision and decision.metadata["decision"] == "rejected")
+    )
+    if previous and not terminal:
+        if previous.actor_id != actor.pk or previous.metadata["reason"] != reason:
+            raise AmendmentConflict()
+        return previous
+    key = f"{report_kind}-amendment-request:{report_id}:v{version.pk}"
+    return record_patient_event(
+        patient=encounter.patient, event_key=f"{key}:after:{previous.pk}" if previous else key,
+        category="report", event_type=f"{report_kind}_amendment_requested",
+        title=f"{report_kind.title()} report amendment requested",
+        source_type=f"{report_kind}_report", source_id=report_id, encounter_id=encounter.encounter_id,
+        actor=actor, organization=encounter.patient.assigned_clinic, visibility="clinic_ops",
+        metadata={"version_id": version.pk, "version": version.version_number, "reason": reason},
+    )
 
 
 def targeted_requires_amendment(report):
@@ -42,6 +75,23 @@ def can_decide_amendment(user, amendment, original_signer_id):
 
 def amendment_decision(amendment):
     return PatientTimelineEvent.objects.filter(event_key=f"report-amendment-decision:{amendment.pk}").first()
+
+
+def amendment_withdrawal(amendment):
+    return PatientTimelineEvent.objects.filter(event_key=f"report-amendment-withdrawn:{amendment.pk}").first()
+
+
+def withdraw_amendment(*, amendment, actor, reason):
+    if amendment.actor_id != actor.pk:
+        raise PermissionDenied("Only the requesting clinician can withdraw this amendment.")
+    return record_patient_event(
+        patient=amendment.patient, event_key=f"report-amendment-withdrawn:{amendment.pk}",
+        category="report", event_type="report_amendment_withdrawn",
+        title="Formal report amendment withdrawn", source_type=amendment.source_type,
+        source_id=amendment.source_id, encounter_id=amendment.encounter_id,
+        actor=actor, organization=amendment.organization, visibility="clinic_ops",
+        metadata={"request_id": amendment.pk, "version_id": amendment.metadata["version_id"], "reason": reason},
+    )
 
 
 def record_amendment_decision(*, amendment, reviewer, original_signer_id, decision, reason):

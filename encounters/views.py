@@ -31,7 +31,9 @@ from organizations.services.branches import (
 from referrals.models import HospitalReferral
 from users.clinical_authority import exact_clinical_authority
 from reports.eye_health import professional_snapshot
-from reports.amendments import amendment_decision
+from reports.amendments import (
+    amendment_decision, amendment_requests, amendment_withdrawal, request_formal_amendment, withdraw_amendment,
+)
 from reports.findings_library import OCULAR_FINDINGS_VERSION, ocular_findings_lines
 from reports.permissions import has_internal_ops_authority
 from reports.models import (
@@ -1343,21 +1345,58 @@ class OcularDiagnosticAssessmentCorrectionView(OcularDiagnosticAssessmentDetailV
         inputs.fields["expected_version"] = serializers.IntegerField(min_value=1)
         inputs.fields["request_amendment"] = serializers.BooleanField(required=False, default=False)
         inputs.fields["open_approved_amendment"] = serializers.BooleanField(required=False, default=False)
+        inputs.fields["withdraw_amendment"] = serializers.BooleanField(required=False, default=False)
+        inputs.fields["amendment_request_id"] = serializers.IntegerField(min_value=1, required=False)
         inputs.is_valid(raise_exception=True)
         reason = inputs.validated_data.get("reason")
         version = assessment.current_version
         if not version or version.pk != inputs.validated_data["expected_version"]:
             return Response({"detail": "The report version changed. Reload before correcting."}, status=409)
+        amendments = amendment_requests("ocular", assessment.pk, encounter, version.pk)
+        if inputs.validated_data["withdraw_amendment"]:
+            request_id = inputs.validated_data.get("amendment_request_id")
+            if not reason or not request_id:
+                return Response({"detail": "A withdrawal reason and amendment request ID are required."}, status=400)
+            amendment = get_object_or_404(amendments, pk=request_id)
+            decision = amendment_decision(amendment)
+            if assessment.report_status != "issued" or (decision and decision.metadata["decision"] == "rejected"):
+                return Response({"detail": "Only an open amendment can be withdrawn."}, status=409)
+            if amendment.actor_id != request.user.pk:
+                raise PermissionDenied("Only the requesting clinician can withdraw this amendment.")
+            if assessment.amendment_request_id:
+                opened = PatientTimelineEvent.objects.filter(event_key=f"ocular-amendment-opened:{amendment.pk}").first()
+                if not opened or assessment.amendment_request_id != amendment.pk:
+                    return Response({"detail": "The original draft baseline is unavailable for this amendment."}, status=409)
+                baseline = opened.metadata["draft_baseline"]
+                for field, value in baseline.items():
+                    setattr(assessment, field, value)
+                assessment.amendment_candidate = None
+                assessment.amendment_request = None
+                assessment.save(update_fields=[*baseline, "amendment_candidate", "amendment_request", "updated_at"])
+            event = withdraw_amendment(amendment=amendment, actor=request.user, reason=reason)
+            if event.metadata["reason"] != reason:
+                return Response({"detail": "A different withdrawal is already recorded."}, status=409)
+            return Response(self.get_serializer(assessment).data)
         if inputs.validated_data["open_approved_amendment"]:
-            amendment = PatientTimelineEvent.objects.filter(
-                event_key=f"encounter:{encounter.pk}:ocular-amendment-request:v{version.version_number}",
-            ).first()
+            amendment = amendments.first()
             decision = amendment_decision(amendment) if amendment else None
-            if assessment.report_status != "issued" or not decision or decision.metadata["decision"] != "approved":
+            if assessment.report_status != "issued" or not decision or decision.metadata["decision"] != "approved" or amendment_withdrawal(amendment):
                 return Response({"detail": "An approved amendment for this issued version is required."}, status=409)
             if not version.audience_artifacts:
                 return Response({"detail": "The original signed artifacts must be bound before an amendment can open."}, status=409)
             if not assessment.amendment_request_id:
+                baseline = {
+                    name: getattr(assessment, name)
+                    for name, field in self.get_serializer(assessment).fields.items()
+                    if not field.read_only
+                }
+                record_patient_event(
+                    patient=encounter.patient, event_key=f"ocular-amendment-opened:{amendment.pk}",
+                    category="report", event_type="ocular_amendment_opened", title="Ocular amendment draft opened",
+                    source_type="ocular_report", source_id=assessment.pk, encounter_id=encounter.encounter_id,
+                    actor=request.user, organization=clinic, visibility="clinic_ops",
+                    metadata={"draft_baseline": baseline},
+                )
                 assessment.amendment_request = amendment
                 assessment.save(update_fields=["amendment_request", "updated_at"])
             return Response(self.get_serializer(assessment).data)
@@ -1375,17 +1414,10 @@ class OcularDiagnosticAssessmentCorrectionView(OcularDiagnosticAssessmentDetailV
                 return Response({"detail": "Formal amendment applies to an issued report."}, status=409)
             if not requires_formal_review:
                 return Response({"detail": "Open a correction draft for this unaccessed report."}, status=409)
-            amendment = record_patient_event(
-                patient=encounter.patient, encounter_id=encounter.encounter_id,
-                event_key=f"encounter:{encounter.pk}:ocular-amendment-request:v{version.version_number}",
-                category="encounter", event_type="ocular_amendment_requested",
-                title="Ocular report amendment requested",
-                source_type="ocular_report", source_id=assessment.pk,
-                actor=request.user, organization=clinic, visibility="clinic_ops",
-                metadata={"version_id": version.pk, "version": version.version_number, "reason": reason},
+            amendment = request_formal_amendment(
+                report_kind="ocular", report_id=assessment.pk, encounter=encounter, version=version,
+                actor=request.user, reason=reason,
             )
-            if amendment.metadata["reason"] != reason:
-                return Response({"detail": "An amendment request already exists for this version."}, status=409)
             return Response({"amendment_request_id": amendment.pk}, status=202)
         if assessment.report_status != "issued" or requires_formal_review:
             return Response({"detail": "This version requires formal amendment review."}, status=409)
