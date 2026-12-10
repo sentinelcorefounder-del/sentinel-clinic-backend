@@ -18,7 +18,7 @@ from patients.models import MasterPatient, Patient
 from referrals.models import HospitalReferral
 from reports.clinical_integrity import snapshot_checksum
 from reports.models import StructuredReport, StructuredReportVersion
-from users.models import UserBranchAccess, UserOrganization
+from users.models import UserBranchAccess, UserOrganization, UserSecurityProfile
 
 from .models import (
     EncounterResponsibleOptometrist,
@@ -447,18 +447,29 @@ class OnwardReferralTests(TestCase):
         referral = self.finalize()
         make_available(user=self.optometrist, referral=referral, idempotency_key="follow-up")
         url = f"/api/onward-referrals/{referral.referral_uuid}/versions/1/follow-up/"
+        queue_url = "/api/ops/clinical-exceptions/"
+        ops = self.user("orf-exception-ops", "sentinel_ops")
+        UserSecurityProfile.objects.create(user=ops, is_internal_sentinel_staff=True)
+        observer = APIClient()
+        observer.force_authenticate(ops)
+        initial = observer.get(queue_url)
+        self.assertEqual(initial.status_code, 200, initial.data)
+        self.assertEqual(initial.data["urgent_onward"][0]["referral_reference"], referral.referral_reference)
         self.client.force_authenticate(self.hospital_user)
+        self.assertEqual(self.client.get(queue_url).status_code, 403)
         self.assertEqual(self.client.post(url, {"stage": "attended"}, format="json").status_code, 409)
         for stage in ("acknowledged", "booked", "attended"):
             response = self.client.post(url, {"stage": stage}, format="json")
             self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(self.client.post(url, {"stage": "attended"}, format="json").status_code, 200)
+        self.assertEqual(observer.get(queue_url).data["urgent_onward"][0]["follow_up"], "attended")
         data = {"stage": "outcome_recorded", "note": "Synthetic outcome"}
         self.assertEqual(self.client.post(url, data, format="json").status_code, 403)
         self.client.force_authenticate(self.optometrist)
         self.assertEqual(self.client.post(url, data, format="json").status_code, 201)
         closed = self.client.post(url, {"stage": "closed", "note": "Follow-up complete"}, format="json")
         self.assertEqual(closed.status_code, 201, closed.data)
+        self.assertEqual(observer.get(queue_url).data["urgent_onward"], [])
         self.assertEqual(len(self.client.get(url).data), 5)
         self.assertEqual(closed.data[-1]["note"], "Follow-up complete")
         self.client.force_authenticate(self.hospital_user)

@@ -25,12 +25,15 @@ from organizations.services.provisioning import (
     provision_hospital_with_admin,
 )
 from organizations.notification_service import notify_organization
+from encounters.models import OcularDiagnosticAssessment
 from patients.models import Patient
 from patients.identity_services import ensure_master_identity
 from payments.services.paystack import initialize_transaction, verify_transaction
 from finance.services import capture_finance_for_hospital_publication
 from referrals.models import HospitalReferral
-from reports.models import EyeHealthScreeningReport, StructuredReport, ReportStatusEvent
+from reports.models import DiabeticRecall, EyeHealthScreeningReport, StructuredReport, ReportStatusEvent
+from reports.permissions import has_internal_ops_authority
+from .clinical_exceptions import pending_secure_delivery, urgent_onward_work
 from reports.clinical_integrity import (
     assert_expected,
     bind_issued_pdf,
@@ -216,9 +219,29 @@ class OpsDashboardView(OpsOnlyMixin, APIView):
         payments = OpsPayment.objects.all()
         reports = StructuredReport.objects.all()
         patients = Patient.objects.all()
+        outstanding = None
+        if has_internal_ops_authority(request.user):
+            targeted = EyeHealthScreeningReport.objects.all()
+            ocular = OcularDiagnosticAssessment.objects.all()
+            overdue = DiabeticRecall.objects.filter(due_date__lt=timezone.localdate()).exclude(
+                status__in=("contacted", "booked", "completed", "deferred"),
+            )
+            outstanding = {
+                "report_reviews": (
+                    reports.filter(report_status="submitted_to_ops").count()
+                    + targeted.filter(review_status=EyeHealthScreeningReport.ReviewStatus.AWAITING_OPS).count()
+                    + ocular.filter(report_status="awaiting_ops").count()
+                ),
+                "amendment_reviews": sum(queryset.filter(amendment_candidate__isnull=False).count()
+                                         for queryset in (reports, targeted, ocular)),
+                "overdue_recalls": overdue.count(),
+                "urgent_onward": urgent_onward_work().count(),
+                "pending_secure_delivery": pending_secure_delivery().count(),
+            }
 
         return Response(
             {
+                "outstanding": outstanding,
                 "referrals": {
                     "total": referrals.count(),
                     "submitted": referrals.filter(referral_status="submitted").count(),

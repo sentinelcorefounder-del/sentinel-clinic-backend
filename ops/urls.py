@@ -1,4 +1,5 @@
 from django.urls import path
+from .clinical_exceptions import OpsClinicalExceptionsView
 
 from .identity_views import (
     OpsHistoricalAccessDecisionView,
@@ -49,6 +50,7 @@ from .views import (
 
 urlpatterns = [
     path("dashboard/", OpsDashboardView.as_view(), name="ops-dashboard"),
+    path("clinical-exceptions/", OpsClinicalExceptionsView.as_view(), name="ops-clinical-exceptions"),
 
     path("referrals/", OpsReferralListView.as_view(), name="ops-referral-list"),
     path("referrals/<int:pk>/", OpsReferralDetailView.as_view(), name="ops-referral-detail"),

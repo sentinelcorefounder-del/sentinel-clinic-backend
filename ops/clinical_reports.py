@@ -101,7 +101,9 @@ class OpsClinicalReportQueueView(APIView):
             "encounter__hospital_referral__source_hospital",
             "clinical_responsibility",
         )
-        if requested_status != "all":
+        if requested_status == "amendment_review":
+            diabetic = diabetic.filter(amendment_candidate__isnull=False)
+        elif requested_status != "all":
             diabetic_status = "submitted_to_ops" if requested_status == "awaiting_ops" else requested_status
             diabetic = diabetic.filter(report_status=diabetic_status)
         if search:
@@ -119,7 +121,9 @@ class OpsClinicalReportQueueView(APIView):
                 "professional_role": getattr(responsibility, "professional_role", "") if responsibility else "",
                 "registration_number": getattr(responsibility, "registration_number", "") if responsibility else "",
             }
-            rows.append(_row("diabetic", report.id, report.encounter, report.report_status, report.submitted_to_ops_at, signer))
+            row = _row("diabetic", report.id, report.encounter, report.report_status, report.submitted_to_ops_at, signer)
+            row["amendment_awaiting_review"] = bool(report.amendment_candidate_id)
+            rows.append(row)
 
         eye_health = EyeHealthScreeningReport.objects.select_related(
             "encounter__patient__assigned_clinic",

@@ -669,6 +669,12 @@ class ReleaseControlTestCase(TestCase):
         self.assertEqual(signed.status_code, 200, signed.data)
         candidate_id = signed.data["amendment_candidate"]
         self.assertEqual(signed.data["issued_version"], original.pk)
+        awaiting = review_client.get("/api/ops/clinical-reports/", {"status": "amendment_review"})
+        self.assertEqual(awaiting.status_code, 200, awaiting.data)
+        self.assertTrue(any(row["kind"] == "diabetic" and row["id"] == report.pk
+                            and row["amendment_awaiting_review"] for row in awaiting.data))
+        dashboard = review_client.get("/api/ops/dashboard/")
+        self.assertEqual(dashboard.data["outstanding"]["amendment_reviews"], 1)
         review_url = f"/api/ops/clinical-reports/diabetic/{report.pk}/amendment-release/"
         review = {"candidate_version": candidate_id, "decision": "issue", "reason": "Reviewed the corrected signed PDF"}
         self.assertEqual(review_client.post(review_url, review, format="json").status_code, 409)
@@ -731,9 +737,23 @@ class ReleaseControlTestCase(TestCase):
         self.assertEqual(self.client.post(url, data, format="json").status_code, 403)
         self.client.force_authenticate(self.clinic_user)
         with override_settings(FRONTEND_URL="https://test.example.test"):
-            with self.captureOnCommitCallbacks(execute=True):
-                response = self.client.post(url, data, format="json")
+            with patch("reports.secure_patient_access.send_mail", return_value=0):
+                with self.captureOnCommitCallbacks(execute=True):
+                    response = self.client.post(url, data, format="json")
             self.assertEqual(response.status_code, 201, response.data)
+            link_id = response.data["id"]
+            self.assertIsNone(PatientReportAccess.objects.get(pk=link_id).submitted_at)
+            observer = APIClient()
+            observer.force_authenticate(self.ops_user)
+            exceptions = observer.get("/api/ops/clinical-exceptions/")
+            self.assertEqual(exceptions.status_code, 200, exceptions.data)
+            queued = exceptions.data["secure_delivery"][0]
+            self.assertEqual(queued["id"], link_id)
+            self.assertNotIn("recipient", queued)
+            with self.captureOnCommitCallbacks(execute=True):
+                retry = self.client.patch(url, {"id": link_id}, format="json")
+            self.assertEqual(retry.status_code, 202, retry.data)
+            self.assertEqual(observer.get("/api/ops/clinical-exceptions/").data["secure_delivery"], [])
             self.assertEqual(len(mail.outbox), 1)
             code = response.data["access_code"]
             self.assertNotIn(code, mail.outbox[0].body)

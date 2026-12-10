@@ -191,6 +191,19 @@ class SecurePatientAccessView(APIView):
         return response
 
     @transaction.atomic
+    def patch(self, request, encounter_id):
+        encounter, clinic = self._scope(request, encounter_id)
+        identifier = serializers.IntegerField(min_value=1).run_validation(request.data.get("id"))
+        link = get_object_or_404(PatientReportAccess, pk=identifier, encounter=encounter, clinic=clinic)
+        if link.revoked_at or link.expires_at <= timezone.now() or not _matches_verified_contact(link, encounter.patient):
+            raise AmendmentConflict("This link is unavailable. Confirm the recipient again before creating a new link.")
+        patient_report_artifacts(encounter, link.pathway, link.versions)
+        if not link.submitted_at:
+            _event(link, "retry_requested", actor=request.user, unique_suffix=f":{timezone.now().isoformat()}")
+            transaction.on_commit(lambda: _submit_after_commit(link.pk))
+        return Response(status=202)
+
+    @transaction.atomic
     def delete(self, request, encounter_id):
         encounter, clinic = self._scope(request, encounter_id)
         identifier = serializers.IntegerField(min_value=1).run_validation(request.query_params.get("id"))

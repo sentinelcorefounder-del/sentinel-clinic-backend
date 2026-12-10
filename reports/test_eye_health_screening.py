@@ -710,6 +710,31 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         bundle = PdfReader(BytesIO(response.content))
         self.assertIn("UNCHANGED DIABETIC REPORT COMPONENT", bundle.pages[0].extract_text())
         self.assertIn("Diabetic Retinal and Glaucoma-Risk Assessment Report", bundle.pages[1].extract_text())
+        from django.core import mail, signing
+        from reports.audience_artifacts import store_pdf_artifacts
+        from reports.secure_patient_access import TOKEN_SALT
+
+        patient_component = labelled_pdf("DIABETIC PATIENT VERSION")
+        artifacts = store_pdf_artifacts("synthetic/combined-diabetic", {"patient": patient_component})
+        StructuredReportVersion.objects.filter(pk=version.pk).update(audience_artifacts=artifacts)
+        self.patient.email = "synthetic-combined@example.test"
+        self.patient.save(update_fields=["email"])
+        with override_settings(FRONTEND_URL="https://test.example.test", EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend"):
+            with self.captureOnCommitCallbacks(execute=True):
+                access = self.client.post(f"/api/reports/encounter/{self.encounter.pk}/patient-access/", {
+                    "pathway": "combined", "versions": {"diabetic": version.pk, "targeted": eye_report.finalized_version_id},
+                    "recipient": self.patient.email, "recipient_confirmed": True, "consent_confirmed": True,
+                }, format="json")
+            self.assertEqual(access.status_code, 201, access.data)
+            self.assertEqual(len(mail.outbox), 1)
+            redeemed = APIClient().post("/api/reports/patient-access/redeem/", {
+                "token": signing.Signer(salt=TOKEN_SALT).sign(str(access.data["id"])), "code": access.data["access_code"],
+            }, format="json")
+        self.assertEqual(redeemed.status_code, 200)
+        patient_bundle = PdfReader(BytesIO(redeemed.content))
+        self.assertIn("DIABETIC PATIENT VERSION", patient_bundle.pages[0].extract_text())
+        self.assertNotIn("UNCHANGED DIABETIC REPORT COMPONENT", patient_bundle.pages[0].extract_text())
+        self.assertGreater(len(patient_bundle.pages), 1)
         correction = self.client.post(f"/api/reports/eye-health/{eye_report.pk}/correction/", {
             "reason": "Amend an accessed combined assessment",
         }, format="json")
