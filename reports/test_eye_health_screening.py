@@ -163,6 +163,66 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         self.assertIsNone(report.finalized_version_id)
         self.assertFalse(report.versions.exists())
 
+    def test_assisted_targeted_signing_requires_consent_grant_preview_and_actual_clinician(self):
+        from consents.models import ConsentRecord
+        from ops.models import OpsAuditLog
+
+        clinician = self.make_user("assisted-targeted-clinician", {"sentinel_ops", "optometrist"}, profile=True)
+        UserSecurityProfile.objects.create(user=clinician, is_internal_sentinel_staff=True)
+        admin = self.make_user("assisted-targeted-admin", {"clinic_admin"}, self.clinic, self.branch)
+        clinic = APIClient()
+        clinic.force_authenticate(admin)
+        assistant = APIClient()
+        assistant.force_authenticate(clinician)
+        grant_path = "/api/organizations/me/assistance-grants/"
+
+        def grant(*, draft, sign):
+            response = clinic.post(grant_path, {
+                "branch": self.branch.pk, "grantee": clinician.username, "purpose": "Synthetic remote reporting",
+                "expires_at": "2099-01-01T00:00:00Z", "can_draft_reports": draft, "can_sign_reports": sign,
+            }, format="json")
+            self.assertEqual(response.status_code, 201, response.data)
+            identifier = response.data["id"]
+            return identifier, f"/api/organizations/assisted-workspace/{identifier}/encounters/{self.encounter.pk}/targeted/"
+
+        read_only, read_path = grant(draft=False, sign=False)
+        self.assertEqual(assistant.post(read_path, {}, format="json").status_code, 404)
+        ConsentRecord.objects.create(consent_id="ASSISTED-TARGETED-CONSENT", patient=self.patient,
+                                     encounter=self.encounter, consent_type="data_sharing", consent_status="granted",
+                                     consent_date=timezone.localdate())
+        self.assertEqual(assistant.post(read_path, {}, format="json").status_code, 403)
+        self.assertEqual(clinic.delete(f"{grant_path}?id={read_only}").status_code, 204)
+        draft_only, draft_path = grant(draft=True, sign=False)
+        saved = assistant.post(draft_path, {
+            "outcome": "routine_eye_examination", "clinical_summary": "Synthetic delegated findings",
+            "advice": "Synthetic clinician-confirmed follow-up",
+        }, format="json")
+        self.assertEqual(saved.status_code, 201, saved.data)
+        report_id = saved.data["id"]
+        sign_data = {"expected_version": saved.data["lock_version"], "signoff_confirmed": True}
+        self.assertEqual(assistant.post(f"{draft_path}{report_id}/finalize/", sign_data, format="json").status_code, 403)
+        self.assertEqual(clinic.delete(f"{grant_path}?id={draft_only}").status_code, 204)
+        signer_grant, sign_path = grant(draft=True, sign=True)
+        final = f"{sign_path}{report_id}/finalize/"
+        preview = f"{sign_path}{report_id}/preview/"
+        self.assertEqual(assistant.post(final, sign_data, format="json").status_code, 409)
+        self.assertEqual(assistant.post(preview, {"report_format": "patient"}, format="json").status_code, 200)
+        self.assertEqual(assistant.post(final, sign_data, format="json").status_code, 409)
+        self.assertEqual(assistant.post(preview, {"report_format": "clinician"}, format="json").status_code, 200)
+        signed = assistant.post(final, sign_data, format="json")
+        self.assertEqual(signed.status_code, 200, signed.data)
+        report = EyeHealthScreeningReport.objects.get(pk=report_id)
+        self.assertEqual(report.signed_by_id, clinician.pk)
+        self.assertEqual(report.finalized_version.clinician_snapshot["assisted_grant_id"], signer_grant)
+        self.assertEqual(report.finalized_version.clinician_snapshot["clinic_id"], self.clinic.pk)
+        self.assertEqual(report.finalized_version.clinician_snapshot["registration_number"], "SYN-001")
+        self.assertEqual(report.encounter.patient.assigned_clinic_id, self.clinic.pk)
+        self.assertEqual(assistant.get(f"{sign_path}{report_id}/pdf/").status_code, 409)
+        self.assertEqual(clinic.delete(f"{grant_path}?id={signer_grant}").status_code, 204)
+        self.assertEqual(assistant.get(sign_path).status_code, 404)
+        self.assertTrue(OpsAuditLog.objects.filter(action="assisted_clinic_targeted_report_signed", actor=clinician,
+                                                   metadata__version_id=report.finalized_version_id).exists())
+
     def test_ops_issued_register_includes_clinic_direct_targeted_report(self):
         report = self.preview_and_finalize(self.save_draft())
         self.assertIsNotNone(report.issued_at)

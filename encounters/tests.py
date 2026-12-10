@@ -901,6 +901,54 @@ class OcularDiagnosticWorkflowTests(TestCase):
         self.assertEqual(stale.status_code, 409)
         self.assertEqual(self.client.get(url).data["impression"], "First saved draft")
 
+    def test_assisted_ocular_signing_requires_scoped_clinician_preview(self):
+        encounter = self.create_ocular_encounter("ASSISTED-OCULAR")
+        self.patient.consent_status = "completed"
+        self.patient.save(update_fields=["consent_status"])
+        ConsentRecord.objects.create(
+            consent_id="ASSISTED-OCULAR", patient=self.patient, encounter=encounter,
+            consent_type="data_sharing", consent_status="granted", consent_date=timezone.localdate(),
+        )
+        from organizations.models import AssistedClinicGrant
+        from users.models import UserSecurityProfile
+        from datetime import timedelta
+
+        clinician = User.objects.create_user("assisted-ocular")
+        clinician.groups.add(Group.objects.get(name="optometrist"), Group.objects.create(name="sentinel_ops"))
+        UserSecurityProfile.objects.create(user=clinician, is_internal_sentinel_staff=True)
+        ClinicalProfessionalProfile.objects.create(
+            user=clinician, display_name="Synthetic Assisted Clinician", professional_role="Optometrist",
+            registration_number="SYN-ASSIST-OCULAR", is_verified=True,
+        )
+        grant = AssistedClinicGrant.objects.create(
+            branch=self.branch, grantee=clinician, granted_by=self.user, purpose="Synthetic delegated ocular reporting",
+            expires_at=timezone.now() + timedelta(hours=1), can_draft_reports=True, can_sign_reports=True,
+        )
+        assistant = APIClient()
+        assistant.force_authenticate(clinician)
+        path = f"/api/organizations/assisted-workspace/{grant.pk}/encounters/{encounter.pk}/ocular/"
+        loaded = assistant.get(path)
+        self.assertEqual(loaded.status_code, 200, loaded.data)
+        saved = assistant.patch(path, {
+            "expected_updated_at": loaded.data["updated_at"], "impression": "Synthetic delegated exam",
+            "management_plan": "Synthetic clinician follow-up", "management_outcome": "monitor",
+        }, format="json")
+        self.assertEqual(saved.status_code, 200, saved.data)
+        sign = {"expected_updated_at": saved.data["updated_at"], "mark_complete": True}
+        self.assertEqual(assistant.get(path + "pdf/", {"preview": "1", "report_format": "patient"}).status_code, 200)
+        self.assertEqual(assistant.patch(path, sign, format="json").status_code, 400)
+        self.assertEqual(assistant.get(path + "pdf/", {"preview": "1", "report_format": "clinician"}).status_code, 200)
+        finalized = assistant.patch(path, sign, format="json")
+        self.assertEqual(finalized.status_code, 200, finalized.data)
+        assessment = OcularDiagnosticAssessment.objects.get(encounter=encounter)
+        self.assertEqual(assessment.signed_by_id, clinician.pk)
+        self.assertEqual(assessment.current_version.clinician_snapshot["assisted_grant_id"], grant.pk)
+        self.assertEqual(assessment.current_version.clinician_snapshot["registration_number"], "SYN-ASSIST-OCULAR")
+        self.assertEqual(assistant.get(path + "pdf/").status_code, 409)
+        grant.revoked_at = timezone.now()
+        grant.save(update_fields=["revoked_at"])
+        self.assertEqual(assistant.get(path).status_code, 404)
+
     def test_signed_ocular_variants_are_bound_and_pass_release_gate(self):
         encounter = self.create_ocular_encounter("SIGNED-PDF")
         ClinicalProfessionalProfile.objects.create(

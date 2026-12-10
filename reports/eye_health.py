@@ -821,11 +821,15 @@ def issued_screening_pdf(version, audience):
 
 
 @transaction.atomic
-def finalize_screening_report(report, *, user, expected_version, signoff_confirmed):
+def finalize_screening_report(report, *, user, expected_version, signoff_confirmed, assistance=None):
     report = EyeHealthScreeningReport.objects.select_for_update(of=("self",)).select_related(
         "encounter__patient__assigned_clinic", "encounter__service_branch"
     ).get(pk=report.pk)
-    authority, clinic, branch = require_eye_health_authority(user, report.encounter)
+    if assistance:
+        grant, authority = assistance
+        clinic, branch = grant.branch.organization, grant.branch
+    else:
+        authority, clinic, branch = require_eye_health_authority(user, report.encounter)
     amendment_draft = bool(report.amendment_request_id and not report.amendment_candidate_id)
     if report.status == report.Status.FINALIZED and not amendment_draft:
         if report.amendment_candidate_id:
@@ -839,6 +843,8 @@ def finalize_screening_report(report, *, user, expected_version, signoff_confirm
         raise ValidationError("A clinician-confirmed summary, outcome and final advice are required.")
     clinician = professional_snapshot(user, authority)
     clinician.update({"clinic_id": clinic.pk, "clinic_name": clinic.name, "branch_id": branch.pk, "branch_name": branch.name})
+    if assistance:
+        clinician["assisted_grant_id"] = grant.pk
     snapshot, checksum, manifest = screening_snapshot(report, clinician)
     if not report.preview_checksum or report.preview_checksum != checksum:
         raise ValidationError("Preview the current assessment report before finalization.")

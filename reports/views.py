@@ -21,6 +21,7 @@ from rest_framework.views import APIView
 from audit.services import record_patient_event
 from audit.models import PatientTimelineEvent
 from common.tenant import get_user_organization
+from organizations.assisted_access import audit_assisted_access, require_assisted_evidence, require_assisted_reporting
 from organizations.models import OrganizationProfile
 from organizations.services.branches import accessible_branch_ids
 from uploads.models import ImageUpload
@@ -1104,33 +1105,45 @@ class StructuredReportPDFView(APIView):
 class EyeHealthScreeningReportView(APIView):
     permission_classes = [IsAuthenticated]
 
-    def _encounter(self, request, encounter_id):
+    def _encounter(self, request, encounter_id, grant_id=None, *, action="read"):
         from encounters.models import ScreeningEncounter
-        encounter = get_object_or_404(
-            ScreeningEncounter.objects.select_related(
-                "patient__assigned_clinic", "patient__assigned_branch", "service_branch"
-            ), pk=encounter_id,
-        )
+        if grant_id is None:
+            grant = None
+            encounter = get_object_or_404(
+                ScreeningEncounter.objects.select_related(
+                    "patient__assigned_clinic", "patient__assigned_branch", "service_branch"
+                ), pk=encounter_id,
+            )
+            require_eye_health_authority(request.user, encounter)
+        else:
+            grant, encounter, _ = require_assisted_reporting(request.user, grant_id, encounter_id, action=action)
         if not encounter.includes_eye_health_screening:
             raise PermissionDenied("This encounter does not include targeted retinal and glaucoma-risk screening.")
-        require_eye_health_authority(request.user, encounter)
-        return encounter
+        return encounter, grant
 
-    def get(self, request, encounter_id):
-        encounter = self._encounter(request, encounter_id)
+    @transaction.atomic
+    def get(self, request, encounter_id, grant_id=None):
+        encounter, grant = self._encounter(request, encounter_id, grant_id)
         report = EyeHealthScreeningReport.objects.filter(encounter=encounter).first()
         if not report:
             return Response({"detail": "No retinal and glaucoma-risk assessment report draft exists."}, status=404)
-        return Response(EyeHealthScreeningReportSerializer(report, context={"request": request}).data)
+        if grant:
+            audit_assisted_access(grant, request.user, "targeted_report_viewed", encounter_id=encounter.pk,
+                                  report_id=report.pk, version_id=report.finalized_version_id)
+        response = Response(EyeHealthScreeningReportSerializer(report, context={"request": request}).data)
+        response["Cache-Control"] = "private, no-store"
+        return response
 
     @transaction.atomic
-    def post(self, request, encounter_id):
-        encounter = self._encounter(request, encounter_id)
+    def post(self, request, encounter_id, grant_id=None):
+        encounter, grant = self._encounter(request, encounter_id, grant_id, action="draft")
         encounter = encounter.__class__.objects.select_for_update().get(pk=encounter.pk)
         report = EyeHealthScreeningReport.objects.select_for_update().filter(encounter=encounter).first()
         _created = report is None
         if report is None:
             report = EyeHealthScreeningReport.objects.create(encounter=encounter)
+        if grant and (report.status == report.Status.FINALIZED or report.amendment_request_id):
+            raise PermissionDenied("Use the existing controlled correction workflow for issued reports.")
         if report.status == report.Status.FINALIZED and (not report.amendment_request_id or report.amendment_candidate_id):
             return Response({"detail": "The finalized assessment report is immutable."}, status=409)
         supplied_version = request.data.get("expected_version")
@@ -1151,6 +1164,8 @@ class EyeHealthScreeningReportView(APIView):
             report, data=payload, partial=True, context={"request": request}
         )
         serializer.is_valid(raise_exception=True)
+        if grant:
+            require_assisted_evidence(report, grant, serializer.validated_data)
         extra = {"preview_checksum": "", "previewed_at": None, "lock_version": report.lock_version + 1}
         if regenerate:
             findings = normalise_structured_findings(
@@ -1159,6 +1174,9 @@ class EyeHealthScreeningReportView(APIView):
             suggestion = generate_suggested_wording(findings)
             extra.update(generated_suggestion=suggestion, clinical_summary=suggestion)
         serializer.save(**extra)
+        if grant:
+            audit_assisted_access(grant, request.user, "targeted_draft_saved", encounter_id=encounter.pk,
+                                  report_id=report.pk, revision=report.lock_version)
         return Response(serializer.data, status=201 if _created else 200)
 
     patch = post
@@ -1168,20 +1186,33 @@ class EyeHealthScreeningPreviewView(APIView):
     permission_classes = [IsAuthenticated]
 
     @transaction.atomic
-    def post(self, request, pk):
+    def post(self, request, pk, grant_id=None, encounter_id=None):
+        grant = None
+        scope = {"pk": pk}
+        if grant_id is not None:
+            grant, encounter, authority = require_assisted_reporting(request.user, grant_id, encounter_id, action="draft")
+            scope["encounter_id"] = encounter.pk
         report = get_object_or_404(
             EyeHealthScreeningReport.objects.select_for_update(of=("self",)).select_related(
                 "encounter__patient__assigned_clinic", "encounter__patient__assigned_branch",
                 "encounter__service_branch",
-            ), pk=pk,
+            ), **scope,
         )
         try:
-            authority, clinic, branch = require_eye_health_authority(request.user, report.encounter)
+            if grant:
+                if report.status == report.Status.FINALIZED or report.amendment_request_id:
+                    raise PermissionDenied("This assisted preview applies to editable drafts.")
+                require_assisted_evidence(report, grant)
+                clinic, branch = grant.branch.organization, grant.branch
+            else:
+                authority, clinic, branch = require_eye_health_authority(request.user, report.encounter)
             clinician = professional_snapshot(request.user, authority)
             clinician.update({
                 "clinic_id": clinic.pk, "clinic_name": clinic.name,
                 "branch_id": branch.pk, "branch_name": branch.name,
             })
+            if grant:
+                clinician["assisted_grant_id"] = grant.pk
             snapshot, checksum, _manifest = screening_snapshot(report, clinician)
             audience = str(request.data.get("report_format") or request.query_params.get("report_format") or "patient").lower()
             pdf, _manifest = build_complete_pdf(report, snapshot, audience=audience, draft=True)
@@ -1190,6 +1221,11 @@ class EyeHealthScreeningPreviewView(APIView):
         report.preview_checksum = checksum
         report.previewed_at = timezone.now()
         report.save(update_fields=["preview_checksum", "previewed_at", "updated_at"])
+        if grant:
+            if audience == "clinician":
+                request.session[f"assisted-targeted-preview:{grant.pk}:{report.pk}"] = [request.user.pk, report.lock_version]
+            audit_assisted_access(grant, request.user, "targeted_draft_previewed", encounter_id=report.encounter_id,
+                                  report_id=report.pk, revision=report.lock_version, audience=audience)
         response = HttpResponse(pdf, content_type="application/pdf")
         response["Content-Disposition"] = f'inline; filename="{report.encounter.encounter_id}-targeted-retinal-glaucoma-risk-preview.pdf"'
         response["Cache-Control"] = "private, no-store, max-age=0"
@@ -1199,19 +1235,70 @@ class EyeHealthScreeningPreviewView(APIView):
 class EyeHealthScreeningFinalizeView(APIView):
     permission_classes = [IsAuthenticated]
 
-    def post(self, request, pk):
-        report = get_object_or_404(EyeHealthScreeningReport, pk=pk)
+    @transaction.atomic
+    def post(self, request, pk, grant_id=None, encounter_id=None):
+        assistance = None
+        scope = {"pk": pk}
+        if grant_id is not None:
+            grant, encounter, authority = require_assisted_reporting(request.user, grant_id, encounter_id, action="sign")
+            scope["encounter_id"] = encounter.pk
+            assistance = (grant, authority)
+        reports = EyeHealthScreeningReport.objects.all()
+        if assistance:
+            reports = reports.select_for_update(of=("self",))
+        report = get_object_or_404(reports, **scope)
+        if assistance:
+            if report.status == report.Status.FINALIZED or report.amendment_request_id:
+                raise PermissionDenied("This assisted signing action applies to editable drafts.")
+            if request.session.get(f"assisted-targeted-preview:{grant.pk}:{report.pk}") != [request.user.pk, report.lock_version]:
+                return Response({"detail": "Preview the saved clinician PDF in this assisted workspace before signing."}, status=409)
+            require_assisted_evidence(report, grant)
         try:
             version = finalize_screening_report(
                 report, user=request.user,
                 expected_version=int(request.data.get("expected_version")),
                 signoff_confirmed=request.data.get("signoff_confirmed") is True,
+                assistance=assistance,
             )
         except (DjangoValidationError, TypeError, ValueError) as exc:
             detail = exc.messages if hasattr(exc, "messages") else [str(exc)]
             return Response({"detail": detail}, status=400)
         report.refresh_from_db()
+        if assistance:
+            audit_assisted_access(grant, request.user, "targeted_report_signed", encounter_id=report.encounter_id,
+                                  report_id=report.pk, version_id=version.pk, revision=report.lock_version)
         return Response(EyeHealthScreeningReportSerializer(report, context={"request": request}).data)
+
+
+class AssistedTargetedPDFView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
+    def get(self, request, grant_id, encounter_id, pk):
+        grant, encounter, _ = require_assisted_reporting(request.user, grant_id, encounter_id, action="read")
+        report = get_object_or_404(EyeHealthScreeningReport.objects.select_for_update(of=("self",)).select_related(
+            "finalized_version", "encounter",
+        ), pk=pk, encounter=encounter)
+        audience = request.query_params.get("report_format", "clinician")
+        if audience != "clinician":
+            raise PermissionDenied("This read-only access is for the clinician report.")
+        if not report.issued_at or not targeted_clean_pdf_ready(report):
+            return Response({"detail": "The signed report is awaiting release clearance."}, status=409)
+        signer_context = report.finalized_version.clinician_snapshot
+        if signer_context.get("clinic_id") != grant.branch.organization_id or signer_context.get("branch_id") != grant.branch_id:
+            raise PermissionDenied("The signed report is outside this assisted clinic and branch.")
+        try:
+            content = issued_screening_pdf(report.finalized_version, audience)
+        except DjangoValidationError as exc:
+            return Response({"detail": exc.messages}, status=409)
+        audit_clean_pdf_access(actor=request.user, report_kind="targeted_report", report_id=report.pk,
+                               version_id=report.finalized_version_id, audience=audience, context="assisted_clinic")
+        audit_assisted_access(grant, request.user, "targeted_pdf_accessed", encounter_id=encounter.pk,
+                              report_id=report.pk, version_id=report.finalized_version_id)
+        response = HttpResponse(content, content_type="application/pdf")
+        response["Content-Disposition"] = 'inline; filename="targeted-clinician-report.pdf"'
+        response["Cache-Control"] = "private, no-store"
+        return response
 
 
 class EyeHealthScreeningCorrectionView(APIView):
@@ -1335,6 +1422,9 @@ class EyeHealthScreeningOpsApproveView(APIView):
         )
         if not report.encounter.hospital_referral_id:
             return Response({"detail": "Clinic-direct reports do not require Ops review."}, status=400)
+        if (report.signed_by_id == request.user.pk and report.finalized_version_id
+                and report.finalized_version.clinician_snapshot.get("assisted_grant_id")):
+            raise PermissionDenied("An assisted report signer cannot also approve the hospital report.")
         if report.status != report.Status.FINALIZED or not report.finalized_version_id:
             return Response({"detail": "Only a clinician-finalized report can be approved."}, status=409)
         if report.review_status == report.ReviewStatus.APPROVED:

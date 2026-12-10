@@ -37,6 +37,7 @@ from reports.amendments import (
 )
 from reports.findings_library import OCULAR_FINDINGS_VERSION, ocular_findings_lines
 from reports.permissions import has_internal_ops_authority
+from organizations.assisted_access import audit_assisted_access, require_assisted_evidence, require_assisted_reporting
 from reports.models import (
     EyeHealthScreeningReport, EyeHealthScreeningReportVersion, PatientReportDelivery,
     ReportStatusEvent, StructuredReport, StructuredReportVersion,
@@ -1050,6 +1051,16 @@ class OcularDiagnosticAssessmentDetailView(
     lookup_field = "encounter_id"
 
     @transaction.atomic
+    def retrieve(self, request, *args, **kwargs):
+        result = super().retrieve(request, *args, **kwargs)
+        if getattr(self, "assisted_grant", None):
+            audit_assisted_access(self.assisted_grant, request.user, "ocular_report_viewed",
+                                  encounter_id=self.kwargs["encounter_id"], report_id=result.data["id"],
+                                  version_id=result.data.get("current_version"))
+            result["Cache-Control"] = "private, no-store"
+        return result
+
+    @transaction.atomic
     def update(self, request, *args, **kwargs):
         try:
             return super().update(request, *args, **kwargs)
@@ -1057,6 +1068,21 @@ class OcularDiagnosticAssessmentDetailView(
             raise serializers.ValidationError(exc.messages) from exc
 
     def get_queryset(self):
+        if "grant_id" in self.kwargs:
+            action = "read"
+            if self.request.method in {"PATCH", "PUT"}:
+                complete = serializers.BooleanField().run_validation(self.request.data.get("mark_complete", False))
+                action = "sign" if complete else "draft"
+            grant, encounter, authority = require_assisted_reporting(
+                self.request.user, self.kwargs["grant_id"], self.kwargs["encounter_id"], action=action,
+            )
+            if not encounter.includes_ocular_diagnostics:
+                raise PermissionDenied("This encounter does not include ocular diagnostics.")
+            self.assisted_grant, self.assisted_authority = grant, authority
+            assessments = OcularDiagnosticAssessment.objects.select_related(
+                "encounter", "encounter__patient", "completed_by",
+            ).filter(encounter=encounter)
+            return assessments if action == "read" else assessments.select_for_update(of=("self",))
         org = get_user_clinic(self.request.user)
         if not org or org.organization_type != "clinic":
             return OcularDiagnosticAssessment.objects.none()
@@ -1074,23 +1100,33 @@ class OcularDiagnosticAssessmentDetailView(
             raise PermissionDenied(
                 "This encounter does not include ocular diagnostics."
             )
-        authority = exact_clinical_authority(self.request.user)
-        if not authority:
-            raise PermissionDenied("Exact optometrist or qualified reviewer authority is required.")
-        clinic = encounter.patient.assigned_clinic
-        user_clinic = get_user_clinic(self.request.user)
-        if not clinic or not user_clinic or user_clinic.pk != clinic.pk:
-            raise PermissionDenied("The clinician is outside the performing clinic.")
-        branch = encounter.service_branch or encounter.patient.assigned_branch
-        if not branch or not self.request.user.branch_access.filter(
-            branch__organization=clinic
-        ).filter(Q(branch=branch) | Q(has_all_branch_access=True)).exists():
-            raise PermissionDenied("The clinician does not have access to the encounter branch.")
+        grant = getattr(self, "assisted_grant", None)
+        if grant:
+            authority = self.assisted_authority
+            clinic, branch = grant.branch.organization, grant.branch
+            if assessment.report_status in {"awaiting_ops", "ops_approved", "issued"} or assessment.amendment_request_id:
+                raise PermissionDenied("This assisted reporting action applies to editable drafts.")
+            if any(field.endswith("_performed") for field in serializer.validated_data):
+                raise PermissionDenied("Assisted reporting does not change assessment procedure records.")
+            require_assisted_evidence(assessment, grant, serializer.validated_data)
+        else:
+            authority = exact_clinical_authority(self.request.user)
+            if not authority:
+                raise PermissionDenied("Exact optometrist or qualified reviewer authority is required.")
+            clinic = encounter.patient.assigned_clinic
+            user_clinic = get_user_clinic(self.request.user)
+            if not clinic or not user_clinic or user_clinic.pk != clinic.pk:
+                raise PermissionDenied("The clinician is outside the performing clinic.")
+            branch = encounter.service_branch or encounter.patient.assigned_branch
+            if not branch or not self.request.user.branch_access.filter(
+                branch__organization=clinic
+            ).filter(Q(branch=branch) | Q(has_all_branch_access=True)).exists():
+                raise PermissionDenied("The clinician does not have access to the encounter branch.")
         amendment_draft = bool(assessment.amendment_request_id and not assessment.amendment_candidate_id)
         if assessment.report_status in {"awaiting_ops", "ops_approved", "issued"} and not amendment_draft:
             raise PermissionDenied("This ocular report is locked while awaiting review or after issue.")
         expected = self.request.data.get("expected_updated_at")
-        if amendment_draft and expected is None:
+        if (amendment_draft or grant) and expected is None:
             raise OcularDraftConflict()
         if expected is not None:
             expected = serializers.DateTimeField().run_validation(expected)
@@ -1099,7 +1135,8 @@ class OcularDiagnosticAssessmentDetailView(
 
         complete = serializers.BooleanField().run_validation(self.request.data.get("mark_complete", False))
         if complete:
-            preview = self.request.session.get(f"ocular_preview:{assessment.pk}")
+            preview_key = f"assisted-ocular-preview:{grant.pk}:{assessment.pk}" if grant else f"ocular_preview:{assessment.pk}"
+            preview = self.request.session.get(preview_key)
             changed = any(
                 getattr(assessment, field) != value for field, value in serializer.validated_data.items()
             )
@@ -1121,6 +1158,8 @@ class OcularDiagnosticAssessmentDetailView(
                 "clinic_id": clinic.pk, "clinic_name": clinic.name,
                 "branch_id": branch.pk, "branch_name": branch.name,
             })
+            if grant:
+                clinician["assisted_grant_id"] = grant.pk
             clinical_snapshot = {
                 "presenting_complaint": assessment.presenting_complaint,
                 "ocular_history": assessment.ocular_history,
@@ -1253,7 +1292,7 @@ class OcularDiagnosticAssessmentDetailView(
                 source_id=assessment.encounter.pk,
                 encounter_id=assessment.encounter.encounter_id,
                 actor=self.request.user,
-                organization=get_user_clinic(self.request.user),
+                organization=clinic,
                 visibility="clinic_ops",
                 metadata={
                     "previous_impression": previous_impression,
@@ -1264,6 +1303,10 @@ class OcularDiagnosticAssessmentDetailView(
             )
         if complete:
             assessment.encounter.update_status_from_related_records()
+        if grant:
+            audit_assisted_access(grant, self.request.user, "ocular_report_signed" if complete else "ocular_draft_saved",
+                                  encounter_id=encounter.pk, report_id=assessment.pk,
+                                  version_id=assessment.current_version_id, revision=assessment.updated_at.isoformat())
 
 
 class OcularDiagnosticAssessmentOpsReviewView(APIView):
@@ -1287,6 +1330,9 @@ class OcularDiagnosticAssessmentOpsReviewView(APIView):
         note = str(request.data.get("note") or "").strip()
         if decision not in {"approve", "return"}:
             return Response({"detail": "Decision must be approve or return."}, status=400)
+        if (decision == "approve" and assessment.signed_by_id == request.user.pk
+                and assessment.current_version.clinician_snapshot.get("assisted_grant_id")):
+            raise PermissionDenied("An assisted report signer cannot also approve the hospital report.")
         now = timezone.now()
         assessment.ops_reviewed_at = now
         assessment.ops_reviewed_by = request.user
@@ -1443,8 +1489,15 @@ class OcularDiagnosticAssessmentCorrectionView(OcularDiagnosticAssessmentDetailV
 
 class OcularDiagnosticAssessmentPDFView(APIView):
     @transaction.atomic
-    def get(self, request, encounter_id):
-        org = get_user_clinic(request.user)
+    def get(self, request, encounter_id, grant_id=None):
+        grant = None
+        preview_requested = request.query_params.get("preview") == "1"
+        if grant_id is not None:
+            grant, _, _ = require_assisted_reporting(request.user, grant_id, encounter_id,
+                                                     action="draft" if preview_requested else "read")
+            org = grant.branch.organization
+        else:
+            org = get_user_clinic(request.user)
         if not org or org.organization_type != "clinic":
             raise PermissionDenied("You are not linked to a clinic.")
         assessment = OcularDiagnosticAssessment.objects.select_for_update(of=("self",)).select_related(
@@ -1462,13 +1515,25 @@ class OcularDiagnosticAssessmentPDFView(APIView):
         encounter = assessment.encounter
         branch_ids = accessible_branch_ids(request.user, org)
         branch_id = encounter.service_branch_id or encounter.patient.assigned_branch_id
-        if branch_id and branch_ids is not None and branch_id not in branch_ids:
+        if not grant and branch_id and branch_ids is not None and branch_id not in branch_ids:
             raise PermissionDenied("Ocular assessment not found for this branch.")
         audience = request.query_params.get("report_format", "clinician")
         if audience not in {"patient", "clinician"}:
             return Response({"detail": "Report format must be patient or clinician."}, status=400)
         version = assessment.current_version
         previous_version = request.query_params.get("superseded_version")
+        if grant:
+            if previous_version is not None or (not preview_requested and audience != "clinician"):
+                raise PermissionDenied("Assisted access only permits an issued clinician report or an authorised draft preview.")
+            if preview_requested:
+                if assessment.report_status not in {"draft", "returned_to_clinic"} or assessment.amendment_request_id:
+                    raise PermissionDenied("This assisted preview applies to editable drafts.")
+                require_assisted_evidence(assessment, grant)
+            elif not version or not version.audience_artifacts:
+                return Response({"detail": "No issued clinician artifact is available."}, status=409)
+            elif (version.clinician_snapshot.get("clinic_id") != grant.branch.organization_id
+                  or version.clinician_snapshot.get("branch_id") != grant.branch_id):
+                raise PermissionDenied("The signed report is outside this assisted clinic and branch.")
         if previous_version is not None:
             if not exact_clinical_authority(request.user):
                 raise PermissionDenied("Clinical authority is required to access superseded reports.")
@@ -1492,7 +1557,7 @@ class OcularDiagnosticAssessmentPDFView(APIView):
             response["Content-Disposition"] = f'inline; filename="{encounter.encounter_id}-v{source.version_number}-superseded-{audience}.pdf"'
             response["Cache-Control"] = "private, no-store"
             return response
-        if request.query_params.get("preview") == "1" and (
+        if preview_requested and (
             assessment.report_status in {"draft", "returned_to_clinic"}
             or (assessment.amendment_request_id and not assessment.amendment_candidate_id)
         ):
@@ -1501,7 +1566,11 @@ class OcularDiagnosticAssessmentPDFView(APIView):
             assessment.signed_at = assessment.completed_at = None
             assessment.completed_by = None
             content = build_ocular_report_pdf(assessment, audience=audience, draft=True, enhanced=True)
-            request.session[f"ocular_preview:{assessment.pk}"] = ocular_preview_revision(assessment, request.user)
+            if grant:
+                if audience == "clinician":
+                    request.session[f"assisted-ocular-preview:{grant.pk}:{assessment.pk}"] = ocular_preview_revision(assessment, request.user)
+            else:
+                request.session[f"ocular_preview:{assessment.pk}"] = ocular_preview_revision(assessment, request.user)
         elif version and version.audience_artifacts:
             if assessment.report_status != "issued" or not financial_clean_pdf_ready(encounter):
                 return Response({"detail": "Signed report distribution is awaiting release clearance."}, status=409)
@@ -1511,7 +1580,7 @@ class OcularDiagnosticAssessmentPDFView(APIView):
                 return Response({"detail": "The signed PDF is unavailable."}, status=409)
             audit_clean_pdf_access(
                 actor=request.user, report_kind="ocular_report", report_id=assessment.pk,
-                version_id=version.pk, audience=audience, context="internal",
+                version_id=version.pk, audience=audience, context="assisted_clinic" if grant else "internal",
             )
         elif assessment.completed_at or version:
             if audience == "patient":
@@ -1527,6 +1596,11 @@ class OcularDiagnosticAssessmentPDFView(APIView):
             f'inline; filename="{assessment.encounter.encounter_id}-ocular-{audience}-report.pdf"'
         )
         response["Cache-Control"] = "private, no-store"
+        if grant:
+            audit_assisted_access(grant, request.user, "ocular_draft_previewed" if preview_requested else "ocular_pdf_accessed",
+                                  encounter_id=encounter_id, report_id=assessment.pk, audience=audience,
+                                  version_id=None if preview_requested else version.pk,
+                                  revision=assessment.updated_at.isoformat())
         return response
 
 
