@@ -755,6 +755,8 @@ class VersionedPricingAndSettlementTests(WalletEngineTests):
             UserSecurityProfile.objects.update_or_create(user=user, defaults={"is_internal_sentinel_staff": True})
 
     def test_verified_direct_receipt_posts_once_without_crediting_wallet(self):
+        from tempfile import TemporaryDirectory
+        from django.test import override_settings
         from finance.manual_receipts import record_verified_patient_receipt
         from finance.services import reconcile_finance_controls
         from payments.models import PaymentTransaction
@@ -782,15 +784,31 @@ class VersionedPricingAndSettlementTests(WalletEngineTests):
             record_verified_patient_receipt(**{**receipt, "currency": "USD"}, verified_by=self.approver)
 
         client = APIClient()
+        storage = TemporaryDirectory()
+        self.addCleanup(storage.cleanup)
+        self.enterContext(override_settings(PRIVATE_CLINICAL_ASSETS_ROOT=storage.name, CLINICAL_ASSETS_USE_PRIVATE_OBJECT_STORAGE=False))
         url = f"/api/finance/financial-records/{self.record.pk}/verify-patient-receipt/"
         payload = {key: value for key, value in receipt.items() if key != "financial_record_id"}
         client.force_authenticate(self.operator)
         self.assertEqual(client.post(url, payload, format="json").status_code, 403)
+        submit_url = url.replace("verify-patient-receipt", "submit-patient-receipt")
+        self.assertEqual(client.post(submit_url, payload).status_code, 400)
+        evidence = SimpleUploadedFile("receipt.pdf", b"synthetic bank receipt", content_type="application/pdf")
+        submitted = client.post(submit_url, {**payload, "evidence": evidence})
+        self.assertEqual(submitted.status_code, 201, submitted.data)
+        self.assertFalse(PaymentTransaction.objects.exists())
+        decision = {"receipt_id": submitted.data["id"], "decision": "approve"}
+        self.operator.groups.add(Group.objects.get(name="finance_approver"))
+        self.assertEqual(client.post(url, decision, format="json").status_code, 400)
         client.force_authenticate(self.approver)
-        response = client.post(url, payload, format="json")
+        download_url = submit_url.replace("submit-patient-receipt/", f"patient-receipts/{submitted.data['id']}/evidence/")
+        download = client.get(download_url)
+        self.assertEqual(download.status_code, 200)
+        self.assertEqual(b"".join(download.streaming_content), b"synthetic bank receipt")
+        response = client.post(url, decision, format="json")
         self.assertEqual(response.status_code, 200, response.data)
-        replay = record_verified_patient_receipt(**receipt, verified_by=self.approver)
-        self.assertEqual(self.record.pk, replay.pk)
+        self.assertEqual(client.post(url, decision, format="json").status_code, 200)
+        replay = EncounterFinancialRecord.objects.get(pk=self.record.pk)
         self.assertEqual(replay.status, replay.Status.CAPTURED)
         self.assertEqual(replay.outstanding_amount, Decimal("0.00"))
         self.assertTrue(replay.financially_releasable)

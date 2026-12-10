@@ -51,7 +51,8 @@ from .permissions import (
     IsInternalFinanceAdministrator, IsInternalFinanceApprover,
     IsInternalFinanceOperator, IsInternalFinanceSessionManager, has_internal_finance_role,
 )
-from .manual_receipts import record_verified_patient_receipt
+from .manual_receipts import decide_patient_receipt, submit_patient_receipt
+from .models import PatientReceiptRequest
 from .documents import UnreliableDocumentSnapshot, render_bank_transfer_document
 from .services import (
     price_encounter, top_up_wallet, adjust_wallet, reserve_wallet_funds,
@@ -752,7 +753,7 @@ class EncounterFinancialRecordViewSet(viewsets.ReadOnlyModelViewSet):
     ).prefetch_related("allocations", "allocations__beneficiary_organization")
 
     def get_permissions(self):
-        role = (IsFinanceViewer if self.action in {"list", "retrieve"}
+        role = (IsFinanceViewer if self.action in {"list", "retrieve", "patient_receipts", "patient_receipt_evidence"}
                 else IsInternalFinanceApprover if self.action == "verify_patient_receipt"
                 else IsInternalFinanceOperator)
         return [IsAuthenticated(), role()]
@@ -767,26 +768,72 @@ class EncounterFinancialRecordViewSet(viewsets.ReadOnlyModelViewSet):
             queryset = queryset.filter(status=status_value)
         return queryset
 
-    @action(detail=True, methods=["post"], url_path="verify-patient-receipt",
-            permission_classes=[IsAuthenticated, IsInternalFinanceApprover])
-    def verify_patient_receipt(self, request, pk=None):
-        # The existing get_permissions override must explicitly allow approvers.
+    @staticmethod
+    def _receipt_request_data(item):
+        return {
+            "id": item.pk, "status": item.status, "receipt": item.receipt,
+            "submitted_by": item.submitted_by_id, "decided_by": item.decided_by_id,
+            "created_at": item.created_at, "decided_at": item.decided_at,
+            "decision_reason": item.decision_reason,
+        }
+
+    @action(detail=True, methods=["get"], url_path="patient-receipts")
+    def patient_receipts(self, request, pk=None):
+        if not _internal_evidence_role(request.user):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        record = self.get_object()
+        receipts = PatientReceiptRequest.objects.filter(financial_record=record).order_by("-pk")
+        return Response([self._receipt_request_data(item) for item in receipts])
+
+    @action(detail=True, methods=["post"], url_path="submit-patient-receipt")
+    def submit_patient_receipt(self, request, pk=None):
         record = self.get_object()
         try:
-            record = record_verified_patient_receipt(
-                financial_record_id=record.pk,
-                amount=request.data.get("amount"),
-                method=request.data.get("method"),
-                reference=request.data.get("reference"),
-                verified_by=request.user,
-                evidence_description=request.data.get("evidence_description"),
-                currency=request.data.get("currency"),
-                received_date=request.data.get("received_date"),
+            item = submit_patient_receipt(
+                financial_record_id=record.pk, actor=request.user, evidence=request.FILES.get("evidence"),
+                **{key: request.data.get(key) for key in (
+                    "amount", "method", "reference", "evidence_description", "currency", "received_date",
+                )},
             )
+        except DjangoValidationError as exc:
+            return _finance_error(exc)
+        return Response(self._receipt_request_data(item), status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["get"], url_path=r"patient-receipts/(?P<receipt_id>[0-9]+)/evidence")
+    def patient_receipt_evidence(self, request, pk=None, receipt_id=None):
+        if not _internal_evidence_role(request.user):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        from uploads.storage import get_private_clinical_storage
+
+        item = PatientReceiptRequest.objects.filter(pk=receipt_id, financial_record=self.get_object()).first()
+        if not item:
+            raise Http404("Receipt submission not found.")
+        try:
+            stream = get_private_clinical_storage().open(item.evidence_key, "rb")
+        except OSError as exc:
+            raise Http404("Evidence file not found.") from exc
+        response = FileResponse(stream, as_attachment=True, filename="receipt-evidence", content_type="application/octet-stream")
+        response["Cache-Control"] = "private, no-store"
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @action(detail=True, methods=["post"], url_path="verify-patient-receipt")
+    def verify_patient_receipt(self, request, pk=None):
+        record = self.get_object()
+        decision = request.data.get("decision")
+        if decision not in ("approve", "reject"):
+            return Response({"detail": "Choose approve or reject."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            item = decide_patient_receipt(
+                financial_record_id=record.pk, receipt_id=request.data.get("receipt_id"), actor=request.user,
+                approve=decision == "approve", reason=request.data.get("reason", ""),
+            )
+        except PatientReceiptRequest.DoesNotExist:
+            raise Http404("Receipt submission not found.")
         except (DjangoValidationError, ValueError, TypeError) as exc:
             message = exc.messages if hasattr(exc, "messages") else [str(exc)]
             return Response({"detail": message}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(self.get_serializer(record).data)
+        return Response(self._receipt_request_data(item))
 
     @action(detail=True, methods=["post"], url_path="sync-lifecycle")
     def sync_lifecycle(self, request, pk=None):

@@ -11,24 +11,17 @@ from django.db.models import Sum
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 from payments.models import PaymentTransaction
-from .models import EncounterFinancialRecord, EncounterSponsorship, FinancialAuditLog
+from uploads.private_uploads import delete_private_object, save_private_upload
+from uploads.storage import get_private_clinical_storage
+from .complimentary import require_role
+from .models import EncounterFinancialRecord, EncounterSponsorship, FinancialAuditLog, PatientReceiptRequest
 from .permissions import has_internal_finance_role
 from .services import recognize_service_partner_earning
 
 
-def record_verified_patient_receipt(*, financial_record_id, amount, method, reference,
-                                    verified_by, evidence_description, currency, received_date):
-    """Capture a fully paid patient encounter once, with immutable audit evidence.
-
-    A caller must first correct the encounter's payer/contract and use the
-    existing pricing workflow. This intentionally refuses to override pricing.
-    """
-    if not verified_by or not getattr(verified_by, 'pk', None) or not getattr(verified_by, 'is_active', False):
-        raise ValidationError('An authenticated, active finance verifier is required.')
-    if not has_internal_finance_role(verified_by, 'approver'):
-        raise ValidationError('An internal Sentinel finance approver is required.')
-    if method not in {EncounterFinancialRecord.PaymentMethod.BANK_TRANSFER,
-                      EncounterFinancialRecord.PaymentMethod.POS}:
+def _receipt_details(*, amount, method, reference, evidence_description, currency, received_date):
+    if method not in (EncounterFinancialRecord.PaymentMethod.BANK_TRANSFER,
+                      EncounterFinancialRecord.PaymentMethod.POS):
         raise ValidationError('Only verified bank transfer or Sentinel POS receipts are supported.')
     if not all(isinstance(value, str) for value in (reference, evidence_description, currency)):
         raise ValidationError('Receipt reference, currency and evidence are required.')
@@ -47,6 +40,31 @@ def record_verified_patient_receipt(*, financial_record_id, amount, method, refe
     if not received_date or received_date > timezone.localdate():
         raise ValidationError('Receipt date is required and cannot be in the future.')
     currency = (currency or '').strip().upper()
+    return {
+        'amount': str(amount), 'method': method, 'reference': reference,
+        'evidence_description': evidence_description, 'currency': currency, 'received_date': received_date.isoformat(),
+    }
+
+
+def record_verified_patient_receipt(*, financial_record_id, amount, method, reference,
+                                    verified_by, evidence_description, currency, received_date, receipt_request=None):
+    """Post external evidence through the canonical direct receipt transaction."""
+    if not verified_by or not getattr(verified_by, 'pk', None) or not getattr(verified_by, 'is_active', False):
+        raise ValidationError('An authenticated, active finance verifier is required.')
+    if not has_internal_finance_role(verified_by, 'approver'):
+        raise ValidationError('An internal Sentinel finance approver is required.')
+    receipt = _receipt_details(amount=amount, method=method, reference=reference,
+                               evidence_description=evidence_description, currency=currency, received_date=received_date)
+    amount = Decimal(receipt['amount'])
+    reference = receipt['reference']
+    currency = receipt['currency']
+    evidence_description = receipt['evidence_description']
+    received_date = receipt['received_date']
+    approval = {} if receipt_request is None else {
+        'receipt_request_id': receipt_request.pk,
+        'submitted_by_id': receipt_request.submitted_by_id,
+        'evidence_sha256': receipt_request.evidence_sha256,
+    }
     posting_reference = 'MANUAL-' + sha256(reference.encode()).hexdigest().upper()
 
     with transaction.atomic():
@@ -57,8 +75,9 @@ def record_verified_patient_receipt(*, financial_record_id, amount, method, refe
                 existing.provider == 'sentinel_manual' and existing.status == PaymentTransaction.Status.POSTED
                 and existing.financial_record_id == record.pk and existing.received_amount == amount
                 and existing.currency == currency and existing.metadata.get('method') == method
-                and existing.metadata.get('received_date') == received_date.isoformat()
+                and existing.metadata.get('received_date') == received_date
                 and existing.metadata.get('evidence_description') == evidence_description
+                and existing.metadata.get('receipt_request_id') == approval.get('receipt_request_id')
             ):
                 return record
             raise ValidationError('This transaction reference has already been recorded.')
@@ -97,8 +116,9 @@ def record_verified_patient_receipt(*, financial_record_id, amount, method, refe
                     currency=currency, expected_amount=amount, received_amount=amount,
                     verified_at=now, posted_at=now,
                     metadata={
-                        'method': method, 'received_date': received_date.isoformat(), 'external_reference': reference,
+                        'method': method, 'received_date': received_date, 'external_reference': reference,
                         'evidence_description': evidence_description, 'verified_by_id': verified_by.pk,
+                        **approval,
                     },
                 )
         except IntegrityError as exc:
@@ -118,9 +138,80 @@ def record_verified_patient_receipt(*, financial_record_id, amount, method, refe
             previous_status=previous, new_status=record.status, actor=verified_by,
             details={'reference': reference, 'method': method, 'amount': str(amount),
                      'payment_transaction_id': payment.pk, 'currency': currency,
-                     'received_date': received_date.isoformat(),
+                     'received_date': received_date, **approval,
                      'evidence_description': evidence_description,
                      'verified_at': now.isoformat()},
         )
         recognize_service_partner_earning(record, trigger_source='verified_patient_receipt')
         return record
+
+
+def submit_patient_receipt(*, financial_record_id, actor, evidence, **details):
+    require_role(actor, 'operator')
+    receipt = _receipt_details(**details)
+    if not evidence or not 0 < evidence.size <= 10 * 1024 * 1024:
+        raise ValidationError('Attach receipt evidence of up to 10 MB.')
+    digest = sha256()
+    for chunk in evidence.chunks():
+        digest.update(chunk)
+    evidence.seek(0)
+    evidence_hash = digest.hexdigest()
+    stored = None
+    try:
+        with transaction.atomic():
+            record = EncounterFinancialRecord.objects.select_for_update().get(pk=financial_record_id)
+            pending = PatientReceiptRequest.objects.filter(financial_record=record, status='pending').first()
+            if pending:
+                if pending.submitted_by_id == actor.pk and pending.receipt == receipt and pending.evidence_sha256 == evidence_hash:
+                    return pending
+                raise ValidationError('An existing receipt submission must be decided first.')
+            if not record.pricing_rule_id or record.status != record.Status.AWAITING_PAYMENT:
+                raise ValidationError('An unpaid, priced financial record is required.')
+            if record.gross_amount != Decimal(receipt['amount']) or record.currency != receipt['currency']:
+                raise ValidationError('The receipt amount and currency must match the priced record.')
+            stored = save_private_upload(evidence, category='patient-receipt-evidence')
+            return PatientReceiptRequest.objects.create(
+                financial_record=record, pricing_rule_id=record.pricing_rule_id, submitted_by=actor,
+                receipt=receipt, evidence_key=stored['key'], evidence_sha256=stored['sha256'],
+            )
+    except Exception:
+        if stored:
+            delete_private_object(stored['key'])
+        raise
+
+
+@transaction.atomic
+def decide_patient_receipt(*, financial_record_id, receipt_id, actor, approve, reason=''):
+    require_role(actor, 'approver')
+    record = EncounterFinancialRecord.objects.select_for_update().get(pk=financial_record_id)
+    request = PatientReceiptRequest.objects.select_for_update().get(pk=receipt_id, financial_record=record)
+    if request.submitted_by_id == actor.pk:
+        raise ValidationError('The submitter cannot decide their own receipt.')
+    decision = request.Status.APPROVED if approve else request.Status.REJECTED
+    if request.status == decision and request.decided_by_id == actor.pk:
+        return request
+    if request.status != request.Status.PENDING:
+        raise ValidationError('This receipt already has a decision.')
+    if approve:
+        if record.pricing_rule_id != request.pricing_rule_id:
+            raise ValidationError('The pricing rule changed after submission. Reject and resubmit the receipt.')
+        digest = sha256()
+        try:
+            with get_private_clinical_storage().open(request.evidence_key, 'rb') as evidence:
+                for chunk in iter(lambda: evidence.read(65536), b''):
+                    digest.update(chunk)
+        except OSError as exc:
+            raise ValidationError('Receipt evidence is unavailable.') from exc
+        if digest.hexdigest() != request.evidence_sha256:
+            raise ValidationError('Receipt evidence no longer matches the original submission.')
+        record_verified_patient_receipt(
+            financial_record_id=record.pk, verified_by=actor, receipt_request=request, **request.receipt,
+        )
+    elif not isinstance(reason, str) or not reason.strip():
+        raise ValidationError('A rejection reason is required.')
+    request.status = decision
+    request.decided_by = actor
+    request.decided_at = timezone.now()
+    request.decision_reason = reason.strip() if not approve else ''
+    request.save(update_fields=['status', 'decided_by', 'decided_at', 'decision_reason', 'updated_at'])
+    return request

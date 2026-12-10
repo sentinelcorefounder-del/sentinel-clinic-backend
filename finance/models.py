@@ -1479,6 +1479,29 @@ class FinanceActionRequest(TimeStampedModel):
             raise ValidationError({"related_entry": "Related entry must belong to the same wallet."})
 
 
+class PatientReceiptRequest(TimeStampedModel):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        APPROVED = "approved", "Approved and posted"
+        REJECTED = "rejected", "Rejected"
+
+    financial_record = models.ForeignKey(EncounterFinancialRecord, on_delete=models.PROTECT)
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="submitted_patient_receipts")
+    decided_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, related_name="decided_patient_receipts")
+    decided_at = models.DateTimeField(null=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
+    receipt = models.JSONField()
+    pricing_rule = models.ForeignKey(PricingRule, on_delete=models.PROTECT)
+    evidence_key = models.CharField(max_length=255)
+    evidence_sha256 = models.CharField(max_length=64)
+    decision_reason = models.TextField(blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(
+            fields=["financial_record"], condition=models.Q(status="pending"), name="fin_one_pending_patient_receipt",
+        )]
+
+
 class FinanceControlAudit(models.Model):
     """Append-only audit record for sensitive finance control activity."""
 
