@@ -313,6 +313,15 @@ class WalletEngineTests(FinanceEngineTests):
         )
         self.assertEqual(first[0].pk, second[0].pk)
         self.assertEqual(first[1].pk, second[1].pk)
+        from finance.services import create_finance_action_request
+
+        with self.assertRaisesMessage(ValidationError, "controlled Treasury reversal"):
+            create_finance_action_request(
+                action_type=FinanceActionRequest.ActionType.REVERSAL, wallet=self.wallet,
+                amount=Decimal("15000.00"), reason="Synthetic prefunding correction",
+                external_reference="TEST-PREFUND-REVERSAL", idempotency_key="prefund-generic-reversal",
+                requested_by=None, related_entry=first[1],
+            )
         with self.assertRaises(ValidationError):
             prefund_wallet_from_sentinel_treasury(
                 treasury_wallet=treasury, target_wallet=self.wallet, amount=Decimal("16000.00"),

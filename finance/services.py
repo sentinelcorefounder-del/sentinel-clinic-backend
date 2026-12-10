@@ -531,6 +531,14 @@ def _control_snapshot(action_request):
     }
 
 
+def _requires_controlled_treasury_correction(entry):
+    return entry is not None and (
+        entry.metadata.get("sentinel_treasury_prefunding") is True
+        or entry.metadata.get("direction") == "captured_prefunding_return"
+        or TreasuryTransfer.objects.filter(ledger_entry=entry).exists()
+    )
+
+
 @transaction.atomic
 def create_finance_action_request(
     *, action_type, wallet, amount, reason, external_reference, idempotency_key,
@@ -538,9 +546,7 @@ def create_finance_action_request(
 ):
     from .models import FinanceActionRequest, FinanceControlAudit, OrganizationWallet
 
-    if action_type == FinanceActionRequest.ActionType.TREASURY_REVERSAL or (
-        related_entry and TreasuryTransfer.objects.filter(ledger_entry=related_entry).exists()
-    ):
+    if action_type == FinanceActionRequest.ActionType.TREASURY_REVERSAL or _requires_controlled_treasury_correction(related_entry):
         raise ValidationError("Use the controlled Treasury reversal request lifecycle.")
     key = _require_idempotency_key(idempotency_key)
     existing = FinanceActionRequest.objects.filter(idempotency_key=key).first()
@@ -586,7 +592,7 @@ def approve_finance_action_request(action_request, *, decided_by):
     request = FinanceActionRequest.objects.select_for_update(of=("self",)).select_related(
         "wallet", "financial_record", "related_entry"
     ).get(pk=action_request.pk)
-    if request.related_entry_id and TreasuryTransfer.objects.filter(ledger_entry_id=request.related_entry_id).exists():
+    if _requires_controlled_treasury_correction(request.related_entry):
         raise ValidationError("Use the controlled Treasury reversal request lifecycle.")
     if request.status == FinanceActionRequest.Status.APPROVED:
         return request
