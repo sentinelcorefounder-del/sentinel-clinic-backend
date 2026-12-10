@@ -700,6 +700,21 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         }, format="json")
         self.assertEqual(correction.status_code, 409, correction.data)
         eye_report.refresh_from_db()
+        referral = HospitalReferral.objects.create(
+            referral_id="SNT-REF-COMBINED-SCOPE", source_hospital=self.hospital,
+            patient=self.patient, first_name=self.patient.first_name, last_name=self.patient.last_name,
+            reason_for_referral="Synthetic combined assessment", matched_clinic=self.clinic,
+        )
+        ScreeningEncounter.objects.filter(pk=self.encounter.pk).update(hospital_referral=referral)
+        EyeHealthScreeningReport.objects.filter(pk=eye_report.pk).update(
+            hospital_released_version_id=eye_report.finalized_version_id, hospital_released_at=timezone.now(),
+        )
+        hospital_user = self.make_user("combined-release-scope", {"hospital_admin"}, self.hospital)
+        self.client.force_authenticate(hospital_user)
+        blocked_bundle = self.client.get(
+            f"/api/reports/eye-health/combined/{self.encounter.pk}/bundle/?report_format=clinician"
+        )
+        self.assertEqual(blocked_bundle.status_code, 403)
 
     def test_targeted_title_limitation_and_safe_deterministic_wording(self):
         findings = {

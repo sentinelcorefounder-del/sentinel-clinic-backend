@@ -1580,7 +1580,11 @@ class CombinedScreeningBundleView(APIView):
             ):
                 raise PermissionDenied("You do not have access to this report bundle.")
             diabetic_referral = diabetic.hospital_referrals.filter(source_hospital=user_org).first()
-            if not structured_clean_pdf_ready(diabetic, hospital_referral=diabetic_referral) or not targeted_clean_pdf_ready(screening, hospital_referral=referral):
+            if (
+                diabetic_referral is None
+                or not structured_clean_pdf_ready(diabetic, hospital_referral=diabetic_referral)
+                or not targeted_clean_pdf_ready(screening, hospital_referral=referral)
+            ):
                 raise PermissionDenied("The exact combined report versions have not been released.")
             screening_version = screening.hospital_released_version
         else:
