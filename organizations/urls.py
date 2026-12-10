@@ -14,8 +14,12 @@ from .views import (
     OrganizationLogoContentView,
 )
 from .staff import OrganizationStaffListCreateView, OrganizationStaffDetailView
+from .assisted_access import AssistedClinicWorkspaceView, ClinicAssistanceGrantView
 
 urlpatterns = [
+    path("me/assistance-grants/", ClinicAssistanceGrantView.as_view(), name="clinic-assistance-grants"),
+    path("assisted-workspace/", AssistedClinicWorkspaceView.as_view(), name="assisted-clinic-workspaces"),
+    path("assisted-workspace/<int:pk>/", AssistedClinicWorkspaceView.as_view(), name="assisted-clinic-workspace"),
     path("", OrganizationListView.as_view(), name="organization-list"),
     path("me/capabilities/", MyOrganizationCapabilityProfileView.as_view(), name="my-organization-capabilities"),
     path("me/notifications/", MyPartnerNotificationListView.as_view(), name="my-partner-notifications"),

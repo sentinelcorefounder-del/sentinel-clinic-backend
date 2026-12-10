@@ -1,0 +1,86 @@
+from datetime import date, timedelta
+
+from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Group
+from django.utils import timezone
+from rest_framework.test import APITestCase
+
+from consents.models import ConsentRecord
+from encounters.models import ScreeningEncounter
+from ops.models import OpsAuditLog
+from patients.models import Patient
+from users.models import UserBranchAccess, UserOrganization, UserSecurityProfile
+from .models import AssistedClinicGrant, Organization, OrganizationBranch
+
+
+class AssistedClinicGrantTests(APITestCase):
+    grants_path = "/api/organizations/me/assistance-grants/"
+    workspace_path = "/api/organizations/assisted-workspace/"
+
+    def setUp(self):
+        self.clinic = Organization.objects.create(clinic_id="ASSIST", name="Synthetic Clinic", organization_type="clinic")
+        self.branch = OrganizationBranch.objects.create(organization=self.clinic, branch_code="MAIN", name="Main")
+        self.other_branch = OrganizationBranch.objects.create(organization=self.clinic, branch_code="OTHER", name="Other")
+        self.admin = self.make_user("assist-clinic-admin", "clinic_admin")
+        self.ops = self.make_user("assist-sentinel", "sentinel_ops", internal=True)
+        self.alternate = self.make_user("assist-other-staff", "sentinel_ops", internal=True)
+        self.impostor = self.make_user("assist-unverified", "sentinel_ops")
+        UserOrganization.objects.create(user=self.admin, organization=self.clinic)
+        UserBranchAccess.objects.create(user=self.admin, branch=self.branch)
+        self.patient = Patient.objects.create(
+            patient_id="SYN-ASSIST", first_name="Synthetic", last_name="Patient", date_of_birth=date(1980, 1, 1),
+            assigned_clinic=self.clinic, assigned_branch=self.branch, consent_status="completed",
+        )
+
+    @staticmethod
+    def make_user(name, role, internal=False):
+        user = get_user_model().objects.create_user(username=name)
+        user.groups.add(Group.objects.get_or_create(name=role)[0])
+        if internal:
+            UserSecurityProfile.objects.create(user=user, is_internal_sentinel_staff=True)
+        return user
+
+    def encounter(self, reference, branch, sharing=True):
+        encounter = ScreeningEncounter.objects.create(
+            encounter_id=reference, patient=self.patient, service_branch=branch, encounter_date=timezone.localdate(),
+        )
+        if sharing:
+            ConsentRecord.objects.create(
+                consent_id=f"C-{reference}", patient=self.patient, encounter=encounter,
+                consent_type="data_sharing", consent_status="granted", consent_date=timezone.localdate(),
+            )
+        return encounter
+
+    def test_named_branch_consent_grant_and_immediate_revocation(self):
+        accepted = self.encounter("ASSIST-YES", self.branch)
+        self.encounter("ASSIST-NO-CONSENT", self.branch, sharing=False)
+        self.encounter("ASSIST-OTHER", self.other_branch)
+        self.client.force_authenticate(self.admin)
+        data = {"branch": self.branch.pk, "grantee": self.ops.username, "purpose": "Synthetic reporting assistance",
+                "expires_at": (timezone.now() + timedelta(hours=1)).isoformat()}
+        self.assertEqual(self.client.post(self.grants_path, {**data, "branch": self.other_branch.pk}, format="json").status_code, 404)
+        self.assertEqual(self.client.post(self.grants_path, {**data, "grantee": self.impostor.username}, format="json").status_code, 400)
+        created = self.client.post(self.grants_path, data, format="json")
+        self.assertEqual(created.status_code, 201, created.data)
+        identifier = created.data["id"]
+        detail_url = f"{self.workspace_path}{identifier}/"
+        self.client.force_authenticate(self.alternate)
+        self.assertEqual(self.client.get(detail_url).status_code, 404)
+        self.client.force_authenticate(self.ops)
+        opened = self.client.get(detail_url)
+        self.assertEqual(opened.status_code, 200, opened.data)
+        self.assertEqual([row["encounter_id"] for row in opened.data["encounters"]], [accepted.encounter_id])
+        self.assertEqual(self.client.post(detail_url, {}, format="json").status_code, 405)
+        ConsentRecord.objects.create(
+            consent_id="WITHDRAW-ASSIST", patient=self.patient, encounter=accepted, consent_date=timezone.localdate(),
+            consent_type="data_sharing", consent_status="withdrawn",
+        )
+        self.assertEqual(self.client.get(detail_url).data["encounters"], [])
+        AssistedClinicGrant.objects.filter(pk=identifier).update(expires_at=timezone.now() - timedelta(seconds=1))
+        self.assertEqual(self.client.get(detail_url).status_code, 404)
+        AssistedClinicGrant.objects.filter(pk=identifier).update(expires_at=timezone.now() + timedelta(hours=1))
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(self.client.delete(f"{self.grants_path}?id={identifier}").status_code, 204)
+        self.client.force_authenticate(self.ops)
+        self.assertEqual(self.client.get(detail_url).status_code, 404)
+        self.assertEqual(OpsAuditLog.objects.filter(action="assisted_clinic_revoked", actor=self.admin).count(), 1)

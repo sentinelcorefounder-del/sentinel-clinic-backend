@@ -342,3 +342,14 @@ class OrganizationProfile(models.Model):
 
         self.full_clean()
         super().save(*args, **kwargs)
+
+
+class AssistedClinicGrant(models.Model):
+    branch = models.ForeignKey(OrganizationBranch, on_delete=models.PROTECT, related_name="assisted_clinic_grants")
+    grantee = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="assisted_clinic_grants")
+    granted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    purpose = models.CharField(max_length=255)
+    expires_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="+")
