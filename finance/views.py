@@ -1211,6 +1211,18 @@ class FinanceDashboardSummaryView(APIView):
         wallet_totals = WalletLedgerEntry.objects.aggregate(
             available=Sum("available_delta"), reserved=Sum("reserved_delta")
         )
+        partners = OrganizationWallet.objects.filter(
+            is_active=True, organization__is_active=True, organization__organization_type__in=("clinic", "hospital"),
+        ).exclude(pk__in=eligible_sentinel_treasury_wallets().values("pk"))
+        balances = partners.values("organization__organization_type", "currency").annotate(
+            wallets=Count("pk", distinct=True), available=Sum("ledger_entries__available_delta"),
+            reserved=Sum("ledger_entries__reserved_delta"),
+        ).order_by("organization__organization_type", "currency")
+        funding = BankTransferFundingRequest.objects.filter(wallet__in=partners).exclude(status__in=(
+            BankTransferFundingRequest.Status.CREDITED, BankTransferFundingRequest.Status.REJECTED,
+            BankTransferFundingRequest.Status.EXPIRED, BankTransferFundingRequest.Status.REVERSED,
+        )).values("wallet__organization__organization_type", "wallet__currency").annotate(total=Count("pk"))
+        pending = {(row["wallet__organization__organization_type"], row["wallet__currency"]): row["total"] for row in funding}
         settlement_totals = SettlementBatch.objects.values("status").annotate(total=Sum("total_amount"))
         return Response({
             "contracts": PartnerContract.objects.count(),
@@ -1219,6 +1231,11 @@ class FinanceDashboardSummaryView(APIView):
             "wallets": OrganizationWallet.objects.filter(is_active=True).count(),
             "wallet_available": str(wallet_totals["available"] or 0),
             "wallet_reserved": str(wallet_totals["reserved"] or 0),
+            "partner_wallets": [{
+                "kind": row["organization__organization_type"], "currency": row["currency"], "wallets": row["wallets"],
+                "available": str(row["available"] or 0), "reserved": str(row["reserved"] or 0),
+                "pending_funding": pending.get((row["organization__organization_type"], row["currency"]), 0),
+            } for row in balances],
             "financial_records": EncounterFinancialRecord.objects.count(),
             "awaiting_payment": EncounterFinancialRecord.objects.filter(status=EncounterFinancialRecord.Status.AWAITING_PAYMENT).count(),
             "captured": EncounterFinancialRecord.objects.filter(status=EncounterFinancialRecord.Status.CAPTURED).count(),

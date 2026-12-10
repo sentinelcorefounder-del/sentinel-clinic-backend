@@ -476,6 +476,26 @@ class SponsorshipAndTreasuryTests(TestCase):
         self.assertEqual(response.status_code, 200)
         if getattr(response, "streaming", False):
             b"".join(response.streaming_content)
+    def test_partner_wallet_summary_separates_treasury_clinic_hospital_and_currency(self):
+        self.fund("25000.00")
+        top_up_wallet(self.afri_wallet, "3000.00", "synthetic-clinic-summary")
+        hospital = Organization.objects.create(clinic_id="SUMMARY-HOSP", name="Synthetic Hospital", organization_type="hospital")
+        hospital_wallet = OrganizationWallet.objects.create(organization=hospital, currency="USD")
+        top_up_wallet(hospital_wallet, "800.00", "synthetic-hospital-summary")
+        BankTransferFundingRequest.objects.create(
+            wallet=hospital_wallet, currency="USD", requested_amount=Decimal("200.00"),
+            status=BankTransferFundingRequest.Status.UNDER_VERIFICATION,
+        )
+        client = APIClient()
+        client.force_authenticate(self.viewer)
+        response = client.get("/api/finance/summary/")
+        self.assertEqual(response.status_code, 200, response.data)
+        partner = {(row["kind"], row["currency"]): row for row in response.data["partner_wallets"]}
+        self.assertEqual(Decimal(partner[("clinic", "NGN")]["available"]), Decimal("3000.00"))
+        self.assertEqual(Decimal(partner[("hospital", "USD")]["available"]), Decimal("800.00"))
+        self.assertEqual(partner[("hospital", "USD")]["pending_funding"], 1)
+        self.assertEqual(partner[("clinic", "NGN")]["pending_funding"], 0)
+
     def test_dashboard_counts_only_verified_sentinel_sources(self):
         self.fund()
         top_up_wallet(
