@@ -762,6 +762,10 @@ class VersionedPricingAndSettlementTests(WalletEngineTests):
         from payments.models import PaymentTransaction
         from django.urls import reverse
 
+        self.rule.allocation_rules.filter(beneficiary_role=AllocationRule.BeneficiaryRole.CLINIC).update(is_active=False)
+        self.rule.allocation_rules.filter(beneficiary_role=AllocationRule.BeneficiaryRole.SENTINEL).update(fixed_amount=Decimal("12500.00"))
+        self.rule.allocation_rules.filter(beneficiary_role=AllocationRule.BeneficiaryRole.HOSPITAL).update(beneficiary_organization=self.organization)
+        self.record = price_encounter(self.encounter, force=True)
         self.record.payer_type = self.record.PayerType.PATIENT
         self.record.payer_organization = None
         self.record.collector_type = self.record.CollectorType.SENTINEL
@@ -824,8 +828,23 @@ class VersionedPricingAndSettlementTests(WalletEngineTests):
             record_verified_patient_receipt(**{**receipt, "amount": "14000.00"}, verified_by=self.approver)
         self.assertEqual(PaymentTransaction.objects.count(), 1)
         self.assertTrue(reconcile_finance_controls()["ok"])
+        partner_share = replay.allocations.get(beneficiary_role=AllocationRule.BeneficiaryRole.HOSPITAL)
+        earn_financial_record_allocations(replay)
+        batch = create_settlement_batch(
+            self.organization, timezone.localdate(), timezone.localdate(), actor=self.operator,
+        )
+        self.assertEqual(batch.total_amount, Decimal("2500.00"))
+        approve_settlement_batch(batch, actor=self.approver)
+        payout_evidence = SimpleUploadedFile("pay-out.pdf", b"verified synthetic payout")
+        paid = mark_settlement_batch_paid(batch, "DIRECT-PAYOUT-123", actor=self.operator, payment_evidence=payout_evidence)
+        self.assertEqual(mark_settlement_batch_paid(batch, "DIRECT-PAYOUT-123", actor=self.operator).pk, paid.pk)
+        self.assertEqual(payment.received_amount - paid.total_amount, Decimal("12500.00"))
+        self.assertFalse(WalletLedgerEntry.objects.exists())
+        self.assertTrue(reconcile_finance_controls()["ok"])
+        EncounterAllocation.objects.filter(pk=partner_share.pk).update(status=EncounterAllocation.Status.EARNED)
+        self.assertEqual(reconcile_finance_controls()["issues"][0]["code"], "SETTLEMENT_PAID_ALLOCATION_MISMATCH")
         PaymentTransaction.objects.filter(pk=payment.pk).update(received_amount=Decimal("14999.00"))
-        self.assertEqual(reconcile_finance_controls()["issues"][0]["code"], "DIRECT_RECEIPT_POSTING_MISMATCH")
+        self.assertIn("DIRECT_RECEIPT_POSTING_MISMATCH", {issue["code"] for issue in reconcile_finance_controls()["issues"]})
 
     def test_revision_with_unbalanced_allocations_preserves_previous_pricing(self):
         administrator = get_user_model().objects.create_user(username="pricing-administrator")

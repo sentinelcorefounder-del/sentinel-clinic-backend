@@ -2,7 +2,7 @@ from decimal import Decimal
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, models, transaction
-from django.db.models import Count, Min, Q, Sum
+from django.db.models import Count, Min, Prefetch, Q, Sum
 from django.utils import timezone
 
 from organizations.notification_service import notify_organization
@@ -682,7 +682,7 @@ def reject_finance_action_request(action_request, *, decided_by, reason):
 def reconcile_finance_controls():
     """Return discrepancies without mutating financial data."""
     from payments.models import PaymentTransaction
-    from .models import OrganizationWallet, WalletReservation, SettlementBatch
+    from .models import OrganizationWallet, WalletReservation, SettlementBatch, SettlementItem
 
     issues = []
     for wallet in OrganizationWallet.objects.all():
@@ -706,13 +706,38 @@ def reconcile_finance_controls():
                 "code": "ALLOCATION_TOTAL_MISMATCH", "financial_record_id": record.pk,
                 "record_total": str(record.allocated_amount), "allocation_total": str(allocation_total),
             })
-    for batch in SettlementBatch.objects.prefetch_related("items"):
+    paid_allocations = {}
+    for batch in SettlementBatch.objects.prefetch_related(Prefetch(
+        "items", queryset=SettlementItem.objects.select_related("allocation"),
+    )):
         item_total = sum((item.amount for item in batch.items.all()), Decimal("0.00"))
         if batch.total_amount != item_total:
             issues.append({
                 "code": "SETTLEMENT_TOTAL_MISMATCH", "settlement_batch_id": batch.pk,
                 "batch_total": str(batch.total_amount), "item_total": str(item_total),
             })
+        if batch.status != SettlementBatch.Status.PAID:
+            continue
+        if not (batch.external_reference and batch.payment_evidence and batch.paid_at and batch.items.all()):
+            issues.append({"code": "SETTLEMENT_PAYMENT_EVIDENCE_MISSING", "settlement_batch_id": batch.pk})
+        for item in batch.items.all():
+            allocation = item.allocation
+            if (
+                item.amount != allocation.amount or item.currency != allocation.currency
+                or item.currency != batch.currency
+                or allocation.beneficiary_organization_id != batch.beneficiary_organization_id
+                or allocation.status != EncounterAllocation.Status.SETTLED
+            ):
+                issues.append({
+                    "code": "SETTLEMENT_PAID_ALLOCATION_MISMATCH", "settlement_batch_id": batch.pk,
+                    "allocation_id": allocation.pk,
+                })
+            previous_batch = paid_allocations.setdefault(allocation.pk, batch.pk)
+            if previous_batch != batch.pk:
+                issues.append({
+                    "code": "SETTLEMENT_ALLOCATION_PAID_TWICE", "settlement_batch_id": batch.pk,
+                    "previous_batch_id": previous_batch, "allocation_id": allocation.pk,
+                })
     manual_postings = {
         payment.pk: payment for payment in PaymentTransaction.objects.filter(provider="sentinel_manual")
     }
