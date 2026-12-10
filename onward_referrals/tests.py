@@ -16,7 +16,8 @@ from encounters.models import OcularDiagnosticAssessment, ScreeningEncounter
 from organizations.models import Organization, OrganizationBranch, PartnerNotification
 from patients.models import MasterPatient, Patient
 from referrals.models import HospitalReferral
-from reports.models import StructuredReport
+from reports.clinical_integrity import snapshot_checksum
+from reports.models import StructuredReport, StructuredReportVersion
 from users.models import UserBranchAccess, UserOrganization
 
 from .models import (
@@ -416,6 +417,31 @@ class OnwardReferralTests(TestCase):
         old.refresh_from_db()
         self.assertEqual(old.status, "superseded")
         self.assertEqual(old.pdf_checksum_sha256, old_checksum)
+
+    def test_onward_referral_tracks_the_issued_retinal_version_during_correction(self):
+        original = {"urgency_outcome": "ophthalmology_required"}
+        signed = StructuredReportVersion.objects.create(
+            report=self.retinal, version_number=1, clinical_snapshot=original,
+            checksum_sha256=snapshot_checksum(original), purpose="initial",
+        )
+        StructuredReport.objects.filter(pk=self.retinal.pk).update(
+            issued_version=signed, report_status="issued", urgency_outcome="routine_followup",
+        )
+        referral = self.finalize(sources=["retinal"])
+        letter = referral.current_version
+        self.assertEqual(letter.clinical_source_snapshot["retinal_version_id"], signed.pk)
+        self.assertEqual(letter.clinical_source_snapshot["retinal_outcome"], "ophthalmology_required")
+        self.assertFalse(source_is_stale(letter))
+
+        replacement = {"urgency_outcome": "routine_followup"}
+        corrected = StructuredReportVersion.objects.create(
+            report=self.retinal, version_number=2, clinical_snapshot=replacement,
+            checksum_sha256=snapshot_checksum(replacement), purpose="returned_correction", source_version=signed,
+        )
+        StructuredReport.objects.filter(pk=self.retinal.pk).update(issued_version=corrected)
+        letter.refresh_from_db()
+        self.assertTrue(source_is_stale(letter))
+        self.assertNotIn("retinal", eligibility(self.encounter)["eligible_sources"])
 
     def test_originating_and_registered_recipient_isolation(self):
         referral = self.finalize()

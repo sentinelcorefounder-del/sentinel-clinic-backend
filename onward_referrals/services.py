@@ -47,12 +47,18 @@ def clinical_records(encounter):
     return ocular, retinal
 
 
+def _source_outcome(record, version, field):
+    if version:
+        return version.clinical_snapshot.get(field, "")
+    return getattr(record, field)
+
+
 def eligible_sources(encounter):
     ocular, retinal = clinical_records(encounter)
     sources = []
-    if ocular and ocular.completed_at and ocular.management_outcome in OCULAR_OUTCOMES:
+    if ocular and ocular.completed_at and _source_outcome(ocular, ocular.current_version, "management_outcome") in OCULAR_OUTCOMES:
         sources.append("ocular")
-    if retinal and retinal.urgency_outcome in RETINAL_OUTCOMES:
+    if retinal and _source_outcome(retinal, retinal.issued_version, "urgency_outcome") in RETINAL_OUTCOMES:
         sources.append("retinal")
     return sources, ocular, retinal
 
@@ -222,10 +228,11 @@ def _minimum_urgency(referral):
     ocular = referral.ocular_assessment
     retinal = referral.retinal_report
     if ocular:
-        mapped = {"refer_emergency": "emergency", "refer_urgent": "urgent", "refer_routine": "routine"}.get(ocular.management_outcome, "routine")
+        outcome = _source_outcome(ocular, ocular.current_version, "management_outcome")
+        mapped = {"refer_emergency": "emergency", "refer_urgent": "urgent", "refer_routine": "routine"}.get(outcome, "routine")
         if URGENCY_RANK[mapped] > URGENCY_RANK[minimum]:
             minimum = mapped
-    if retinal and retinal.urgency_outcome == "urgent_referral" and URGENCY_RANK["urgent"] > URGENCY_RANK[minimum]:
+    if retinal and _source_outcome(retinal, retinal.issued_version, "urgency_outcome") == "urgent_referral" and URGENCY_RANK["urgent"] > URGENCY_RANK[minimum]:
         minimum = "urgent"
     return minimum
 
@@ -259,8 +266,10 @@ def _snapshots(referral, version, responsibility):
         "sources": referral.clinical_sources,
         "ocular_updated_at": ocular.updated_at.isoformat() if ocular else "",
         "retinal_updated_at": retinal.updated_at.isoformat() if retinal else "",
-        "ocular_outcome": ocular.management_outcome if ocular else "",
-        "retinal_outcome": retinal.urgency_outcome if retinal else "",
+        "ocular_version_id": ocular.current_version_id if ocular else None,
+        "retinal_version_id": retinal.issued_version_id if retinal else None,
+        "ocular_outcome": _source_outcome(ocular, ocular.current_version, "management_outcome") if ocular else "",
+        "retinal_outcome": _source_outcome(retinal, retinal.issued_version, "urgency_outcome") if retinal else "",
         "visual_acuity": "; ".join((
             _referral_visual_acuity(referral.encounter, "right", "RE/OD"),
             _referral_visual_acuity(referral.encounter, "left", "LE/OS"),
@@ -398,10 +407,18 @@ def source_is_stale(version):
     referral = version.referral
     ocular = referral.ocular_assessment
     retinal = referral.retinal_report
-    if ocular and snapshot.get("ocular_updated_at") != ocular.updated_at.isoformat():
-        return True
+    if ocular:
+        bound = snapshot.get("ocular_version_id")
+        if bound and bound != ocular.current_version_id:
+            return True
+        if not bound and snapshot.get("ocular_updated_at") != ocular.updated_at.isoformat():
+            return True
     if retinal and (
-        snapshot.get("retinal_updated_at") != retinal.updated_at.isoformat()
+        (
+            snapshot["retinal_version_id"] != retinal.issued_version_id
+            if snapshot.get("retinal_version_id")
+            else snapshot.get("retinal_updated_at") != retinal.updated_at.isoformat()
+        )
         or retinal.report_status in {"returned_to_clinic", "ops_rejected"}
     ):
         return True
