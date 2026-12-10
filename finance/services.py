@@ -1121,7 +1121,9 @@ def prefund_wallet_from_sentinel_treasury(*, treasury_wallet, target_wallet, amo
         raise ValidationError("Treasury and target wallets must be different.")
 
     wallet_ids = sorted([treasury_wallet.pk, target_wallet.pk])
-    locked = {w.pk: w for w in OrganizationWallet.objects.select_for_update().select_related("organization").filter(pk__in=wallet_ids)}
+    locked = {w.pk: w for w in OrganizationWallet.objects.select_for_update(of=("self",)).select_related(
+        "organization",
+    ).filter(pk__in=wallet_ids).order_by("pk")}
     treasury = locked.get(treasury_wallet.pk)
     target = locked.get(target_wallet.pk)
     if not treasury or not target:
@@ -1140,6 +1142,13 @@ def prefund_wallet_from_sentinel_treasury(*, treasury_wallet, target_wallet, amo
     if debit or credit:
         if not (debit and credit):
             raise ValidationError("Incomplete prior prefunding transfer detected; manual review required.")
+        if (debit.wallet_id != treasury.pk or credit.wallet_id != target.pk or credit.related_entry_id != debit.pk
+                or debit.available_delta != -amount or credit.available_delta != amount
+                or debit.currency != treasury.currency or credit.currency != target.currency
+                or not debit.metadata.get("sentinel_treasury_prefunding") or not credit.metadata.get("sentinel_treasury_prefunding")
+                or debit.metadata.get("direction") != "treasury_to_operating_debit"
+                or credit.metadata.get("direction") != "treasury_to_operating_credit"):
+            raise ValidationError("This prefunding request identifier is already bound to a different transfer.")
         return debit, credit
     if treasury.available_balance < amount:
         raise ValidationError("Sentinel Treasury does not have enough available funds for this prefunding transfer.")

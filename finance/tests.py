@@ -313,6 +313,11 @@ class WalletEngineTests(FinanceEngineTests):
         )
         self.assertEqual(first[0].pk, second[0].pk)
         self.assertEqual(first[1].pk, second[1].pk)
+        with self.assertRaises(ValidationError):
+            prefund_wallet_from_sentinel_treasury(
+                treasury_wallet=treasury, target_wallet=self.wallet, amount=Decimal("16000.00"),
+                idempotency_key="prefund-test-001", reference="MISMATCHED-PREFUND",
+            )
         self.assertEqual(treasury.available_balance, Decimal("35000.00"))
         self.assertEqual(self.wallet.available_balance, Decimal("15000.00"))
 
