@@ -675,7 +675,11 @@ def _record_finance_action_approval(request, wallet, entry, decided_by, before, 
     request.decided_by = decided_by
     request.decided_at = timezone.now()
     request.posted_entry = entry
-    request.save(update_fields=["status", "decided_by", "decided_at", "posted_entry", "updated_at"])
+    fields = ["status", "decided_by", "decided_at", "posted_entry", "updated_at"]
+    if treasury_entry:
+        request.approved_snapshot = {"operating_debit_id": entry.pk, "treasury_credit_id": treasury_entry.pk}
+        fields.append("approved_snapshot")
+    request.save(update_fields=fields)
     record = request.financial_record
     if record and request.action_type in {
         FinanceActionRequest.ActionType.REFUND, FinanceActionRequest.ActionType.REVERSAL,

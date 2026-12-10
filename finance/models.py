@@ -1448,6 +1448,11 @@ class FinanceActionRequest(TimeStampedModel):
             models.CheckConstraint(
                 condition=~models.Q(action_type="treasury_reversal") | models.Q(treasury_transfer__isnull=False, amount__gt=0),
                 name="fin_reversal_transfer_required"),
+            models.CheckConstraint(
+                condition=~models.Q(action_type="prefunding_return", status="approved")
+                | models.Q(approved_snapshot__has_keys=["operating_debit_id", "treasury_credit_id"]),
+                name="fin_prefunding_return_requires_pair",
+            ),
         ]
 
     def save(self, *args, **kwargs):

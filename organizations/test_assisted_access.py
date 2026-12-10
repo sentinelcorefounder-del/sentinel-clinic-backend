@@ -135,3 +135,17 @@ class AssistedClinicGrantTests(APITestCase):
         grant.revoked_at = timezone.now()
         grant.save(update_fields=["revoked_at"])
         self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_previous_app_can_insert_a_grant_with_delivery_disabled(self):
+        from django.db import connection
+
+        now = timezone.now()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO organizations_assistedclinicgrant "
+                "(branch_id, grantee_id, granted_by_id, purpose, can_draft_reports, can_sign_reports, expires_at, created_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                [self.branch.pk, self.ops.pk, self.admin.pk, "Previous backend insert", False, False,
+                 now + timedelta(hours=1), now],
+            )
+        self.assertFalse(AssistedClinicGrant.objects.get(purpose="Previous backend insert").can_deliver_reports)

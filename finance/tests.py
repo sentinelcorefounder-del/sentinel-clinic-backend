@@ -346,6 +346,7 @@ class WalletEngineTests(FinanceEngineTests):
         )
 
     def test_controlled_unused_prefunding_returns_preserve_external_funds(self):
+        from django.db import IntegrityError, transaction
         from finance.services import approve_finance_action_request, create_finance_action_request
 
         roles = {}
@@ -393,6 +394,8 @@ class WalletEngineTests(FinanceEngineTests):
         self.assertEqual(pools.data[0]["available"], "475000.00")
         action = request(Decimal("475000.00"), "return-remaining")
         self.assertEqual(request(Decimal("475000.00"), "return-remaining").pk, action.pk)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            FinanceActionRequest.objects.filter(pk=action.pk).update(status=FinanceActionRequest.Status.APPROVED)
         self.assertEqual(self.wallet.available_balance, Decimal("475140.00"))
         roles["operator"].groups.add(Group.objects.get(name="finance_approver"))
         with self.assertRaisesMessage(ValidationError, "requester cannot approve"):

@@ -143,7 +143,10 @@ def post_prefunding_return(request, wallet, treasury, actor):
     credit = request.related_entry
     if request.amount <= 0 or request.amount > returnable_prefunding(credit, wallet, treasury):
         raise ValidationError("Return amount exceeds verified unused Treasury prefunding.")
-    metadata = {"finance_action_request_id": request.pk, "prefunding_credit_entry_id": credit.pk}
+    metadata = {
+        "finance_action_request_id": request.pk, "prefunding_credit_entry_id": credit.pk,
+        "sentinel_treasury_prefunding": True,
+    }
     common = dict(
         entry_type=WalletLedgerEntry.EntryType.TRANSFER, currency=credit.currency, reserved_delta=0,
         related_entry=credit, reference=request.external_reference, actor=actor,
