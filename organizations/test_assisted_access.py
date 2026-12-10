@@ -1,4 +1,5 @@
 from datetime import date, timedelta
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
@@ -9,6 +10,7 @@ from consents.models import ConsentRecord
 from encounters.models import ScreeningEncounter
 from ops.models import OpsAuditLog
 from patients.models import Patient
+from reports.models import PatientReportAccess
 from users.models import UserBranchAccess, UserOrganization, UserSecurityProfile
 from .models import AssistedClinicGrant, Organization, OrganizationBranch
 
@@ -95,3 +97,41 @@ class AssistedClinicGrantTests(APITestCase):
         self.assertEqual(self.client.get(detail_url).status_code, 404)
         self.assertEqual(OpsAuditLog.objects.filter(action="assisted_clinic_revoked", actor=self.admin).count(), 1)
         self.assertEqual(OpsAuditLog.objects.filter(action="assisted_clinic_encounter_viewed", actor=self.ops).count(), 1)
+
+    def test_secure_delivery_requires_separate_active_grant_and_records_the_actor(self):
+        from django.test import override_settings
+
+        self.ops.groups.add(Group.objects.get_or_create(name="optometrist")[0])
+        accepted = self.encounter("ASSIST-DELIVERY", self.branch)
+        outside = self.encounter("ASSIST-DELIVERY-OUTSIDE", self.other_branch)
+        self.patient.email = "synthetic-delivery@example.invalid"
+        self.patient.save(update_fields=["email"])
+        grant = AssistedClinicGrant.objects.create(
+            branch=self.branch, grantee=self.ops, granted_by=self.admin,
+            purpose="Synthetic delegated delivery", expires_at=timezone.now() + timedelta(hours=1),
+        )
+        root = f"{self.workspace_path}{grant.pk}/encounters/"
+        url = f"{root}{accepted.pk}/patient-access/"
+        self.client.force_authenticate(self.ops)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        grant.can_deliver_reports = True
+        grant.save(update_fields=["can_deliver_reports"])
+        self.assertEqual(self.client.get(f"{root}{outside.pk}/patient-access/").status_code, 404)
+        payload = {
+            "pathway": "diabetic", "versions": {"diabetic": 1}, "recipient": self.patient.email,
+            "recipient_confirmed": True, "consent_confirmed": True,
+        }
+        with override_settings(FRONTEND_URL="https://synthetic.example.invalid"), patch(
+            "reports.secure_patient_access.patient_report_artifacts",
+        ) as artifacts:
+            wrong = self.client.post(url, {**payload, "recipient": "unknown@example.invalid"}, format="json")
+            self.assertEqual(wrong.status_code, 403)
+            response = self.client.post(url, payload, format="json")
+            self.assertEqual(response.status_code, 201, response.data)
+            self.assertEqual(artifacts.call_args.args[0].pk, accepted.pk)
+            self.assertEqual(artifacts.call_args.args[2], payload["versions"])
+        self.assertEqual(PatientReportAccess.objects.get(pk=response.data["id"]).issued_by_id, self.ops.pk)
+        self.assertTrue(OpsAuditLog.objects.filter(action="assisted_clinic_delivery_post", actor=self.ops, entity_id=str(grant.pk)).exists())
+        grant.revoked_at = timezone.now()
+        grant.save(update_fields=["revoked_at"])
+        self.assertEqual(self.client.get(url).status_code, 404)

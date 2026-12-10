@@ -58,30 +58,39 @@ def track_patient_correction(*, encounter, pathway, previous_version, replacemen
             )
 
 
-def patient_report_artifacts(encounter, pathway, expected_versions):
-    if not financial_clean_pdf_ready(encounter):
-        raise AmendmentConflict("The report requires existing financial release clearance.")
+def issued_patient_report_versions(encounter, pathway, *, lock=False):
+    def records(model, version_field):
+        queryset = model.objects.select_related(version_field)
+        return queryset.select_for_update(of=("self",)) if lock else queryset
+
     versions = {}
     diabetic = None
     if pathway in {"diabetic", "combined"}:
-        diabetic = StructuredReport.objects.select_for_update(of=("self",)).select_related("issued_version").filter(
+        diabetic = records(StructuredReport, "issued_version").filter(
             encounter=encounter, report_status="issued", issued_version__isnull=False,
         ).first()
         if diabetic:
             versions["diabetic"] = diabetic.issued_version
     if pathway in {"targeted", "combined"}:
-        targeted = EyeHealthScreeningReport.objects.select_for_update(of=("self",)).select_related("finalized_version").filter(
+        targeted = records(EyeHealthScreeningReport, "finalized_version").filter(
             encounter=encounter, status=EyeHealthScreeningReport.Status.FINALIZED, issued_at__isnull=False,
         ).first()
         if targeted and targeted.finalized_version_id:
             versions["targeted"] = targeted.finalized_version
     if pathway == "ocular":
-        ocular = OcularDiagnosticAssessment.objects.select_for_update(of=("self",)).select_related("current_version").filter(
+        ocular = records(OcularDiagnosticAssessment, "current_version").filter(
             encounter=encounter, report_status="issued",
         ).first()
         if ocular and ocular.current_version_id:
             versions["ocular"] = ocular.current_version
 
+    return diabetic, versions
+
+
+def patient_report_artifacts(encounter, pathway, expected_versions):
+    if not financial_clean_pdf_ready(encounter):
+        raise AmendmentConflict("The report requires existing financial release clearance.")
+    diabetic, versions = issued_patient_report_versions(encounter, pathway, lock=True)
     required = {"diabetic", "targeted"} if pathway == "combined" else {pathway}
     if pathway == "combined" and encounter.service_package != ScreeningEncounter.ServicePackage.COMBINED:
         raise AmendmentConflict("This encounter does not have a combined report bundle.")

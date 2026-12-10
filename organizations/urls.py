@@ -21,12 +21,14 @@ from reports.views import (
     StructuredReportPDFView, CombinedScreeningBundleView, clinic_issue_report, submit_report_to_ops,
 )
 from encounters.views import OcularDiagnosticAssessmentDetailView, OcularDiagnosticAssessmentPDFView
+from reports.secure_patient_access import SecurePatientAccessView
 
 urlpatterns = [
     path("me/assistance-grants/", ClinicAssistanceGrantView.as_view(), name="clinic-assistance-grants"),
     path("assisted-workspace/", AssistedClinicWorkspaceView.as_view(), name="assisted-clinic-workspaces"),
     path("assisted-workspace/<int:pk>/", AssistedClinicWorkspaceView.as_view(), name="assisted-clinic-workspace"),
     path("assisted-workspace/<int:pk>/encounters/<int:encounter_id>/", AssistedClinicWorkspaceView.as_view(), name="assisted-encounter"),
+    path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/patient-access/", SecurePatientAccessView.as_view(), name="assisted-patient-access"),
     path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/targeted/", EyeHealthScreeningReportView.as_view(), name="assisted-targeted-report"),
     path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/targeted/<int:pk>/preview/", EyeHealthScreeningPreviewView.as_view(), name="assisted-targeted-preview"),
     path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/targeted/<int:pk>/finalize/", EyeHealthScreeningFinalizeView.as_view(), name="assisted-targeted-finalize"),

@@ -28,6 +28,7 @@ def _serialize(grant):
         "grantee": grant.grantee.username, "purpose": grant.purpose, "expires_at": grant.expires_at,
         "revoked_at": grant.revoked_at, "scope": "read",
         "can_draft_reports": grant.can_draft_reports, "can_sign_reports": grant.can_sign_reports,
+        "can_deliver_reports": grant.can_deliver_reports,
     }
 
 
@@ -48,7 +49,8 @@ def audit_assisted_access(grant, actor, action, *, encounter_id=None, **details)
         entity_id=str(grant.pk), metadata={"clinic_id": grant.branch.organization_id, "branch_id": grant.branch_id,
                                           "grantee_id": grant.grantee_id, "encounter_id": encounter_id,
                                           "can_draft_reports": grant.can_draft_reports,
-                                          "can_sign_reports": grant.can_sign_reports, **details},
+                                          "can_sign_reports": grant.can_sign_reports,
+                                          "can_deliver_reports": grant.can_deliver_reports, **details},
     )
 
 
@@ -70,6 +72,7 @@ class ClinicAssistanceGrantView(APIView):
         inputs.fields["expires_at"] = serializers.DateTimeField()
         inputs.fields["can_draft_reports"] = serializers.BooleanField(default=False)
         inputs.fields["can_sign_reports"] = serializers.BooleanField(default=False)
+        inputs.fields["can_deliver_reports"] = serializers.BooleanField(default=False)
         inputs.is_valid(raise_exception=True)
         data = inputs.validated_data
         branch = get_object_or_404(branches.select_for_update(of=("self",)), pk=data["branch"])
@@ -80,6 +83,8 @@ class ClinicAssistanceGrantView(APIView):
             raise ValidationError({"can_sign_reports": "Signing requires an explicit drafting grant as well."})
         if data["can_draft_reports"] and not exact_clinical_authority(user):
             raise ValidationError({"grantee": "Reporting requires a clinician with clinical author authority."})
+        if data["can_deliver_reports"] and not exact_clinical_authority(user):
+            raise ValidationError({"grantee": "Report delivery requires clinical authority."})
         if data["can_sign_reports"] and not getattr(getattr(user, "clinical_professional_profile", None), "is_verified", False):
             raise ValidationError({"grantee": "Signing requires a verified professional profile."})
         if data["expires_at"] <= timezone.now():
@@ -91,6 +96,7 @@ class ClinicAssistanceGrantView(APIView):
         grant = AssistedClinicGrant.objects.create(
             branch=branch, grantee=user, granted_by=request.user, purpose=data["purpose"], expires_at=data["expires_at"],
             can_draft_reports=data["can_draft_reports"], can_sign_reports=data["can_sign_reports"],
+            can_deliver_reports=data["can_deliver_reports"],
         )
         audit_assisted_access(grant, request.user, "granted")
         return Response(_serialize(grant), status=201)
@@ -144,6 +150,10 @@ def require_assisted_reporting(user, grant_id, encounter_id, *, action):
         "patient__assigned_clinic", "patient__assigned_branch", "service_branch",
     ), pk=encounter_id)
     authority = exact_clinical_authority(user)
+    if action == "deliver":
+        if not (grant.can_deliver_reports and authority):
+            raise PermissionDenied("An explicit delivery grant and clinical authority are required.")
+        return grant, encounter, authority
     if action != "read" and not (grant.can_draft_reports and authority):
         raise PermissionDenied("An explicit drafting grant and clinical author authority are required.")
     if action == "sign" and not grant.can_sign_reports:
@@ -227,6 +237,24 @@ class AssistedClinicWorkspaceView(APIView):
                         "id", "investigation_type", "laterality", "test_type", "original_filename",
                     )),
                 )
+            if grant.can_deliver_reports and exact_clinical_authority(request.user):
+                from reports.distribution import financial_clean_pdf_ready
+                from reports.patient_redistribution import issued_patient_report_versions
+
+                deliveries = []
+                if financial_clean_pdf_ready(encounter):
+                    _, versions = issued_patient_report_versions(encounter, "combined")
+                    if encounter.includes_ocular_diagnostics:
+                        _, ocular_versions = issued_patient_report_versions(encounter, "ocular")
+                        versions.update(ocular_versions)
+                    deliveries = [
+                        {"pathway": kind, "versions": {kind: version.pk}}
+                        for kind, version in versions.items() if version.audience_artifacts.get("patient")
+                    ]
+                    ready = {item["pathway"]: next(iter(item["versions"].values())) for item in deliveries}
+                    if encounter.service_package == ScreeningEncounter.ServicePackage.COMBINED and {"diabetic", "targeted"} <= ready.keys():
+                        deliveries.append({"pathway": "combined", "versions": {kind: ready[kind] for kind in ("diabetic", "targeted")}})
+                data["encounter"]["patient_delivery_options"] = deliveries
             audit_assisted_access(grant, request.user, "encounter_viewed", encounter_id=encounter.pk)
         response = Response(data)
         response["Cache-Control"] = "private, no-store"

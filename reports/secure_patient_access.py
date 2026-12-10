@@ -135,15 +135,22 @@ def send_correction_access(encounter_id, component, previous_version, replacemen
 class SecurePatientAccessView(APIView):
     permission_classes = [IsAuthenticated]
 
-    def _scope(self, request, encounter_id):
+    def _scope(self, request, encounter_id, grant_id=None):
+        if grant_id is not None:
+            from organizations.assisted_access import audit_assisted_access, require_assisted_reporting
+
+            grant, encounter, _ = require_assisted_reporting(request.user, grant_id, encounter_id, action="deliver")
+            audit_assisted_access(grant, request.user, f"delivery_{request.method.lower()}", encounter_id=encounter.pk)
+            return encounter, grant.branch.organization
         encounter = get_object_or_404(ScreeningEncounter.objects.select_related(
             "patient__assigned_clinic", "service_branch",
         ), pk=encounter_id)
         _, clinic, _ = require_eye_health_authority(request.user, encounter)
         return encounter, clinic
 
-    def get(self, request, encounter_id):
-        encounter, clinic = self._scope(request, encounter_id)
+    @transaction.atomic
+    def get(self, request, encounter_id, grant_id=None):
+        encounter, clinic = self._scope(request, encounter_id, grant_id)
         links = PatientReportAccess.objects.filter(
             encounter=encounter, clinic=clinic, patient=encounter.patient,
             pathway=request.query_params.get("pathway", ""),
@@ -154,8 +161,8 @@ class SecurePatientAccessView(APIView):
         } for link in links]})
 
     @transaction.atomic
-    def post(self, request, encounter_id):
-        encounter, clinic = self._scope(request, encounter_id)
+    def post(self, request, encounter_id, grant_id=None):
+        encounter, clinic = self._scope(request, encounter_id, grant_id)
         fields = serializers.Serializer(data=request.data)
         fields.fields["pathway"] = serializers.ChoiceField(choices=("diabetic", "targeted", "ocular", "combined"))
         fields.fields["versions"] = serializers.DictField(child=serializers.IntegerField(min_value=1))
@@ -191,8 +198,8 @@ class SecurePatientAccessView(APIView):
         return response
 
     @transaction.atomic
-    def patch(self, request, encounter_id):
-        encounter, clinic = self._scope(request, encounter_id)
+    def patch(self, request, encounter_id, grant_id=None):
+        encounter, clinic = self._scope(request, encounter_id, grant_id)
         identifier = serializers.IntegerField(min_value=1).run_validation(request.data.get("id"))
         link = get_object_or_404(PatientReportAccess, pk=identifier, encounter=encounter, clinic=clinic)
         if link.revoked_at or link.expires_at <= timezone.now() or not _matches_verified_contact(link, encounter.patient):
@@ -204,8 +211,8 @@ class SecurePatientAccessView(APIView):
         return Response(status=202)
 
     @transaction.atomic
-    def delete(self, request, encounter_id):
-        encounter, clinic = self._scope(request, encounter_id)
+    def delete(self, request, encounter_id, grant_id=None):
+        encounter, clinic = self._scope(request, encounter_id, grant_id)
         identifier = serializers.IntegerField(min_value=1).run_validation(request.query_params.get("id"))
         links = PatientReportAccess.objects.select_for_update().filter(encounter=encounter, clinic=clinic)
         link = get_object_or_404(links, pk=identifier)
