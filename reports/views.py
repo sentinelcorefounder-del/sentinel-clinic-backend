@@ -590,8 +590,10 @@ class ClinicReportListView(APIView):
     permission_classes = [CanManageReports]
 
     def get(self, request):
+        from django.db.models import Q
+
         structured = StructuredReport.objects.select_related(
-            "patient", "patient__assigned_clinic", "encounter",
+            "patient", "patient__assigned_clinic", "patient__master_patient", "encounter",
             "submitted_to_ops_by", "ops_reviewed_by",
         ).prefetch_related("status_events").all()
         historical = HistoricalReportDocument.objects.select_related(
@@ -600,14 +602,18 @@ class ClinicReportListView(APIView):
         ).all()
 
         user = request.user
-        if not user.is_superuser:
-            user_groups = set(user.groups.values_list("name", flat=True))
-            if "ops_admin" not in user_groups:
-                org = get_user_organization(user)
-                if not org:
-                    return Response([])
-                structured = structured.filter(patient__assigned_clinic=org)
-                historical = historical.filter(patient__assigned_clinic=org)
+        if not (user.is_superuser or has_internal_ops_authority(user)):
+            org = get_user_organization(user)
+            if not org or org.organization_type != "clinic":
+                return Response([])
+            scope = Q(patient__assigned_clinic=org)
+            branches = accessible_branch_ids(user, org)
+            if branches is not None:
+                scope &= Q(encounter__service_branch_id__in=branches) | Q(
+                    encounter__service_branch__isnull=True, patient__assigned_branch_id__in=branches,
+                )
+            structured = structured.filter(scope)
+            historical = historical.filter(scope)
 
         status_filter = (request.query_params.get("status") or "").strip()
         if status_filter and status_filter != "all":
@@ -621,13 +627,14 @@ class ClinicReportListView(APIView):
 
         search = (request.query_params.get("search") or "").strip()
         if search:
-            from django.db import models as db_models
-            sq = (db_models.Q(report_id__icontains=search) | db_models.Q(patient__patient_id__icontains=search) |
-                  db_models.Q(patient__first_name__icontains=search) | db_models.Q(patient__last_name__icontains=search) |
-                  db_models.Q(encounter__encounter_id__icontains=search))
-            hq = (db_models.Q(historical_report_id__icontains=search) | db_models.Q(patient__patient_id__icontains=search) |
-                  db_models.Q(patient__first_name__icontains=search) | db_models.Q(patient__last_name__icontains=search) |
-                  db_models.Q(encounter__encounter_id__icontains=search) | db_models.Q(original_filename__icontains=search))
+            sq = (Q(report_id__icontains=search) | Q(patient__patient_id__icontains=search) |
+                  Q(patient__master_patient__sentinel_patient_id__icontains=search) |
+                  Q(patient__first_name__icontains=search) | Q(patient__last_name__icontains=search) |
+                  Q(encounter__encounter_id__icontains=search))
+            hq = (Q(historical_report_id__icontains=search) | Q(patient__patient_id__icontains=search) |
+                  Q(patient__master_patient__sentinel_patient_id__icontains=search) |
+                  Q(patient__first_name__icontains=search) | Q(patient__last_name__icontains=search) |
+                  Q(encounter__encounter_id__icontains=search) | Q(original_filename__icontains=search))
             structured = structured.filter(sq)
             historical = historical.filter(hq)
 

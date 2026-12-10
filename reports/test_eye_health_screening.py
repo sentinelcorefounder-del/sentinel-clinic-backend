@@ -18,7 +18,7 @@ from encounters.models import OcularDiagnosticAssessment, OcularInvestigation, S
 from organizations.models import Organization, OrganizationBranch
 from patients.models import MasterPatient, Patient
 from reports.eye_health import LIMITATION, generate_suggested_wording
-from reports.models import EyeHealthScreeningReport, StructuredReport, StructuredReportVersion
+from reports.models import EyeHealthScreeningReport, HistoricalReportDocument, StructuredReport, StructuredReportVersion
 from finance.models import EncounterFinancialRecord
 from referrals.models import HospitalReferral
 from uploads.storage import get_private_clinical_storage
@@ -629,6 +629,18 @@ class EyeHealthScreeningWorkflowTests(TestCase):
             encounter_date=self.encounter.encounter_date, service_branch=self.other_branch,
         )
         EyeHealthScreeningReport.objects.create(encounter=other)
+        StructuredReport.objects.create(
+            encounter=other, patient=self.patient, report_id="RPT-REGISTER-OTHER",
+            review_date=other.encounter_date, report_status="draft",
+        )
+        HistoricalReportDocument.objects.create(
+            encounter=other, patient=self.patient, title="Out of scope",
+            report_date=other.encounter_date, uploaded_by=self.optometrist, document="synthetic/other.pdf",
+        )
+        visible_historical = HistoricalReportDocument.objects.create(
+            encounter=self.encounter, patient=self.patient, title="In scope",
+            report_date=self.encounter.encounter_date, uploaded_by=self.optometrist, document="synthetic/visible.pdf",
+        )
         ocular_encounter = ScreeningEncounter.objects.create(
             encounter_id="ENC-REGISTER-OCULAR", patient=self.patient,
             encounter_date=self.encounter.encounter_date, service_branch=self.branch,
@@ -643,6 +655,9 @@ class EyeHealthScreeningWorkflowTests(TestCase):
             {(row["report_type"], row["id"]) for row in response.data},
             {("targeted", report.pk), ("ocular", ocular.pk)},
         )
+        historical = self.client.get("/api/reports/clinic/", {"status": "historical"})
+        self.assertEqual(historical.status_code, 200)
+        self.assertEqual([row["report_id"] for row in historical.data], [visible_historical.historical_report_id])
 
     def test_stale_draft_save_is_a_controlled_conflict(self):
         report = self.save_draft()
