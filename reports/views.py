@@ -45,7 +45,7 @@ from .clinical_integrity import (
     latest_version, issued_structured_pdf,
     require_responsible_clinician,
     require_structured_preview,
-    structured_preview_evidence,
+    structured_preview_evidence, structured_preview_key,
     sync_responsibility_to_verified_profile,
 )
 from .clinical_wording import apply_generated_wording
@@ -250,6 +250,29 @@ class HistoricalReportContentView(HistoricalReportAccessMixin, APIView):
         return response
 
 
+def _assisted_diabetic_scope(request, grant_id, encounter_id, *, action):
+    if grant_id is None:
+        return None
+    assistance = require_assisted_reporting(request.user, grant_id, encounter_id, action=action)
+    if not assistance[1].includes_diabetic_screening:
+        raise PermissionDenied("This encounter does not include diabetic reporting.")
+    return assistance
+
+
+def _validate_assisted_diabetic_draft(report, assistance, updates=None):
+    if assistance:
+        if report.issued_version_id or report.amendment_request_id:
+            raise PermissionDenied("Use the existing controlled correction workflow for issued reports.")
+        require_assisted_evidence(report, assistance[0], updates)
+
+
+def _assisted_report_audit(request, assistance, action, report, version=None):
+    if assistance:
+        audit_assisted_access(assistance[0], request.user, action, encounter_id=report.encounter_id,
+                              report_id=report.pk, version_id=version.pk if version else None,
+                              revision=report.lock_version)
+
+
 class StructuredReportRulesMixin:
     @staticmethod
     def _clinical_metadata(data):
@@ -408,6 +431,10 @@ class StructuredReportListCreateView(
             "ops_reviewed_by",
         ).all()
 
+        if "grant_id" in self.kwargs:
+            _, encounter, _ = _assisted_diabetic_scope(self.request, self.kwargs["grant_id"], self.kwargs["encounter_id"], action="read")
+            return queryset.filter(encounter=encounter, patient_id=encounter.patient_id)
+
         report_status = self.request.query_params.get("report_status")
         if report_status:
             queryset = queryset.filter(report_status=report_status)
@@ -426,12 +453,33 @@ class StructuredReportListCreateView(
 
         return queryset.filter(patient__assigned_clinic=org)
 
+    @transaction.atomic
+    def list(self, request, *args, **kwargs):
+        if "grant_id" not in kwargs:
+            return super().list(request, *args, **kwargs)
+        assistance = _assisted_diabetic_scope(request, kwargs["grant_id"], kwargs["encounter_id"], action="read")
+        encounter = assistance[1]
+        reports = list(StructuredReport.objects.filter(encounter=encounter, patient_id=encounter.patient_id))
+        for report in reports:
+            _assisted_report_audit(request, assistance, "diabetic_report_viewed", report, report.issued_version)
+        response = Response(self.get_serializer(reports, many=True).data)
+        response["Cache-Control"] = "private, no-store"
+        return response
+
+    @transaction.atomic
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=self._serializer_data(request.data))
         serializer.is_valid(raise_exception=True)
         user = self.request.user
         patient = serializer.validated_data.get("patient")
         encounter = serializer.validated_data.get("encounter")
+
+        assistance = _assisted_diabetic_scope(request, kwargs.get("grant_id"), kwargs.get("encounter_id"), action="draft")
+        if assistance:
+            if encounter.pk != assistance[1].pk or patient.pk != assistance[1].patient_id:
+                raise PermissionDenied("The report must use the authorised encounter and patient.")
+            for field in set(serializer.validated_data) - {*CLINICAL_FIELDS, "patient", "encounter"}:
+                serializer.validated_data.pop(field)
 
         if not encounter.includes_diabetic_screening:
             raise PermissionDenied(
@@ -457,8 +505,9 @@ class StructuredReportListCreateView(
                     report_owner=("clinic" if encounter.workflow_route == "clinic_managed" else "sentinel")
                 )
                 responsibility, authority, _ = accept_responsibility(
-                    user=user, report=report, **self._clinical_metadata(request.data)
+                    user=user, report=report, assistance=assistance, **self._clinical_metadata(request.data)
                 )
+                _validate_assisted_diabetic_draft(report, assistance)
                 apply_generated_wording(report)
                 apply_recall_schedule(report)
                 report.save(update_fields=[
@@ -466,7 +515,7 @@ class StructuredReportListCreateView(
                     "recall_due_date", "recall_status", "updated_at",
                 ])
                 version, _ = create_version_if_changed(
-                    report=report, editor=user, responsibility=responsibility, purpose="initial"
+                    report=report, editor=user, responsibility=responsibility, purpose="initial", assistance=assistance
                 )
                 report.lock_version = 1
                 report.save(update_fields=["lock_version", "updated_at"])
@@ -487,6 +536,7 @@ class StructuredReportListCreateView(
                     }, status=status.HTTP_409_CONFLICT,
                 )
             raise
+        _assisted_report_audit(request, assistance, "diabetic_draft_created", report, version)
         output = self.get_serializer(report)
         return Response(output.data, status=status.HTTP_201_CREATED)
 
@@ -507,6 +557,10 @@ class StructuredReportDetailView(
             "ops_reviewed_by",
         ).all()
 
+        if "grant_id" in self.kwargs:
+            _, encounter, _ = _assisted_diabetic_scope(self.request, self.kwargs["grant_id"], self.kwargs["encounter_id"], action="read")
+            return queryset.filter(encounter=encounter, patient_id=encounter.patient_id)
+
         user = self.request.user
         if user.is_superuser:
             return queryset
@@ -521,32 +575,49 @@ class StructuredReportDetailView(
 
         return queryset.filter(patient__assigned_clinic=org)
 
+    @transaction.atomic
+    def retrieve(self, request, *args, **kwargs):
+        if "grant_id" not in kwargs:
+            return super().retrieve(request, *args, **kwargs)
+        assistance = _assisted_diabetic_scope(request, kwargs["grant_id"], kwargs["encounter_id"], action="read")
+        report = get_object_or_404(StructuredReport, pk=kwargs["pk"], encounter=assistance[1],
+                                   patient_id=assistance[1].patient_id)
+        _assisted_report_audit(request, assistance, "diabetic_report_viewed", report, report.issued_version)
+        response = Response(self.get_serializer(report).data)
+        response["Cache-Control"] = "private, no-store"
+        return response
+
     def update(self, request, *args, **kwargs):
         partial = kwargs.pop("partial", False)
         with transaction.atomic():
-            report = self.get_queryset().select_for_update(of=("self",)).get(pk=kwargs["pk"])
+            assistance = _assisted_diabetic_scope(request, kwargs.get("grant_id"), kwargs.get("encounter_id"), action="draft")
+            queryset = self.get_queryset() if not assistance else StructuredReport.objects.filter(
+                encounter_id=assistance[1].pk, patient_id=assistance[1].patient_id,
+            )
+            report = get_object_or_404(queryset.select_for_update(of=("self",)), pk=kwargs["pk"])
             assert_expected(report, expected_version(request.data))
             self._validate_report_editable(report, request.user)
             serializer = self.get_serializer(
                 report, data=self._serializer_data(request.data), partial=partial
             )
             serializer.is_valid(raise_exception=True)
-            if report.amendment_request_id:
+            if assistance or report.amendment_request_id:
                 data = serializer.validated_data
                 if any(data.get(field) != getattr(report, field) for field in ("encounter", "patient") if field in data):
-                    raise PermissionDenied("Amendments retain the original patient and encounter.")
+                    raise PermissionDenied("The report retains the original patient and encounter.")
                 for field in set(data) - set(CLINICAL_FIELDS):
                     data.pop(field)
+            _validate_assisted_diabetic_draft(report, assistance, serializer.validated_data)
             self._validate_report_prerequisites(serializer, report.patient, report.encounter)
             self._apply_encounter_va_defaults(serializer, report.encounter)
             responsibility = ReportClinicalResponsibility.objects.filter(report=report).first()
             responsibility_changed = False
             if responsibility and responsibility.current_clinician_id == request.user.pk:
-                responsibility, authority = require_responsible_clinician(request.user, report)
+                responsibility, authority = require_responsible_clinician(request.user, report, assistance=assistance)
             else:
                 had_responsibility = responsibility is not None
                 responsibility, authority, responsibility_changed = accept_responsibility(
-                    user=request.user, report=report, **self._clinical_metadata(request.data)
+                    user=request.user, report=report, assistance=assistance, **self._clinical_metadata(request.data)
                 )
                 if responsibility_changed:
                     event_once(
@@ -569,6 +640,7 @@ class StructuredReportDetailView(
                 if responsibility_changed:
                     report.lock_version += 1
                     report.save(update_fields=["lock_version", "updated_at"])
+                _assisted_report_audit(request, assistance, "diabetic_draft_saved", report)
                 return Response(self.get_serializer(report).data)
             report = serializer.save()
             apply_generated_wording(report)
@@ -580,11 +652,12 @@ class StructuredReportDetailView(
             purpose = "returned_correction" if report.report_status in {"returned_to_clinic", "ops_rejected"} else "clinical_edit"
             version, created = create_version_if_changed(
                 report=report, editor=request.user, responsibility=responsibility,
-                purpose=purpose, correction_note=request.data.get("correction_note", ""),
+                purpose=purpose, correction_note=request.data.get("correction_note", ""), assistance=assistance,
             )
             if created:
                 report.lock_version += 1
                 report.save(update_fields=["lock_version", "updated_at"])
+            _assisted_report_audit(request, assistance, "diabetic_draft_saved", report, version)
         return Response(self.get_serializer(report).data)
 
 
@@ -730,15 +803,22 @@ class PatientReportListView(generics.ListAPIView):
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated, CanSubmitReportToOps])
-def submit_report_to_ops(request, pk):
+def submit_report_to_ops(request, pk, grant_id=None, encounter_id=None):
     with transaction.atomic():
+        assistance = _assisted_diabetic_scope(request, grant_id, encounter_id, action="sign")
+        scope = {"pk": pk}
+        if assistance:
+            if request.data.get("signoff_confirmed") is not True:
+                raise PermissionDenied("Explicit clinician sign-off is required.")
+            scope.update(encounter_id=assistance[1].pk, patient_id=assistance[1].patient_id)
         report = StructuredReport.objects.select_for_update(of=("self",)).select_related(
             "patient", "patient__assigned_clinic", "encounter",
-        ).filter(pk=pk).first()
+        ).filter(**scope).first()
         if not report:
             raise Http404("Report not found.")
+        _validate_assisted_diabetic_draft(report, assistance)
         assert_expected(report, expected_version(request.data))
-        responsibility, authority = require_responsible_clinician(request.user, report)
+        responsibility, authority = require_responsible_clinician(request.user, report, assistance=assistance)
         signer_profile = sync_responsibility_to_verified_profile(
             responsibility, user=request.user, authority=authority
         )
@@ -752,11 +832,11 @@ def submit_report_to_ops(request, pk):
         if is_resubmission and not resubmission_note:
             return Response({"detail": "A resubmission note is required."}, status=status.HTTP_400_BAD_REQUEST)
         StructuredReportRulesMixin()._validate_report_can_be_submitted_to_ops(report)
-        require_structured_preview(request, report)
+        require_structured_preview(request, report, assistance)
         version = latest_version(report)
-        if not version:
+        if assistance or not version:
             version, _ = create_version_if_changed(
-                report=report, editor=request.user, responsibility=responsibility, purpose="initial"
+                report=report, editor=request.user, responsibility=responsibility, purpose="initial", assistance=assistance
             )
         key = (request.data.get("idempotency_key") or f"submit:{report.lock_version}").strip()[:120]
         prior = ReportStatusEvent.objects.filter(report=report, idempotency_key=key).first()
@@ -795,6 +875,7 @@ def submit_report_to_ops(request, pk):
             note="Report resubmitted to Sentinel Ops." if is_resubmission else "Report submitted to Sentinel Ops.",
             correction_note=resubmission_note, idempotency_key=key,
         )
+        _assisted_report_audit(request, assistance, "diabetic_report_signed", report, version)
         local_referral = sync_report_to_local_hospital_referral(report)
 
     return Response(
@@ -815,16 +896,23 @@ def submit_report_to_ops(request, pk):
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated, CanSubmitReportToOps])
-def clinic_issue_report(request, pk):
+def clinic_issue_report(request, pk, grant_id=None, encounter_id=None):
     created_pdf = False
     issued_version = None
     try:
         with transaction.atomic():
+            assistance = _assisted_diabetic_scope(request, grant_id, encounter_id, action="sign")
+            scope = {"pk": pk}
+            if assistance:
+                if request.data.get("signoff_confirmed") is not True:
+                    raise PermissionDenied("Explicit clinician sign-off is required.")
+                scope.update(encounter_id=assistance[1].pk, patient_id=assistance[1].patient_id)
             report = StructuredReport.objects.select_for_update(of=("self",)).select_related(
                 "patient", "patient__assigned_clinic", "encounter"
-            ).filter(pk=pk).first()
+            ).filter(**scope).first()
             if not report:
                 raise Http404("Report not found.")
+            _validate_assisted_diabetic_draft(report, assistance)
             assert_expected(report, expected_version(request.data))
 
             clinic = report.patient.assigned_clinic
@@ -839,7 +927,7 @@ def clinic_issue_report(request, pk):
             if not profile.can_issue_reports_directly:
                 raise PermissionDenied("This clinic is not permitted to issue reports directly.")
 
-            responsibility, authority = require_responsible_clinician(request.user, report)
+            responsibility, authority = require_responsible_clinician(request.user, report, assistance=assistance)
             signer_profile = sync_responsibility_to_verified_profile(
                 responsibility,
                 user=request.user,
@@ -851,11 +939,11 @@ def clinic_issue_report(request, pk):
             signer_role = signer_profile["professional_role"]
             signer_registration_number = signer_profile["registration_number"]
             StructuredReportRulesMixin()._validate_report_can_be_clinic_issued(report)
-            require_structured_preview(request, report)
+            require_structured_preview(request, report, assistance)
             issued_version = latest_version(report)
-            if not issued_version:
+            if assistance or not issued_version:
                 issued_version, _ = create_version_if_changed(
-                    report=report, editor=request.user, responsibility=responsibility, purpose="initial"
+                    report=report, editor=request.user, responsibility=responsibility, purpose="initial", assistance=assistance
                 )
             previous_status = report.report_status
             now = timezone.now()
@@ -909,6 +997,7 @@ def clinic_issue_report(request, pk):
                        from_status="issued", to_status="issued", source_version=issued_version,
                        target_version=issued_version, authority_used=authority,
                        note="Issued report queued for Sentinel distribution.")
+            _assisted_report_audit(request, assistance, "diabetic_report_signed", report, issued_version)
     except Exception:
         if created_pdf:
             delete_bound_pdf(issued_version)
@@ -935,9 +1024,11 @@ class StructuredReportPDFView(APIView):
     permission_classes = [IsAuthenticated, CanManageReports]
 
     @transaction.atomic
-    def get(self, request, pk):
+    def get(self, request, pk, grant_id=None, encounter_id=None):
         from .pdf_renderer import ReportPDFRenderer, normalise_report_format
 
+        preview_requested = request.query_params.get("preview") == "1"
+        assistance = _assisted_diabetic_scope(request, grant_id, encounter_id, action="draft" if preview_requested else "read")
         queryset = StructuredReport.objects.select_for_update(of=("self",)).select_related(
             "patient",
             "patient__assigned_clinic",
@@ -950,10 +1041,43 @@ class StructuredReportPDFView(APIView):
             "encounter__ocular_investigations",
         )
 
+        if assistance:
+            queryset = queryset.filter(encounter_id=assistance[1].pk, patient_id=assistance[1].patient_id)
         try:
             report = queryset.get(pk=pk)
         except StructuredReport.DoesNotExist:
             raise Http404("Report not found.")
+
+        if assistance:
+            audience = request.query_params.get("report_format", "clinician")
+            if audience not in {"patient", "clinician"} or (not preview_requested and audience != "clinician"):
+                raise PermissionDenied("Assisted access only permits an issued clinician report or an authorised draft preview.")
+            if preview_requested:
+                _validate_assisted_diabetic_draft(report, assistance)
+                StructuredReportRulesMixin()._validate_report_editable(report, request.user)
+                require_responsible_clinician(request.user, report, lock=False, assistance=assistance)
+                content = ReportPDFRenderer(report=report, request=request, report_format=audience, force_draft=True).build()
+                if audience == "clinician":
+                    request.session[structured_preview_key(report, assistance)] = structured_preview_evidence(report, request.user)
+                _assisted_report_audit(request, assistance, "diabetic_draft_previewed", report, latest_version(report))
+            else:
+                version = report.issued_version
+                if not version or not financial_clean_pdf_ready(report.encounter) or not structured_clean_pdf_ready(report):
+                    return Response({"detail": "The signed report is awaiting release clearance."}, status=409)
+                context = version.responsibility_snapshot
+                if context.get("clinic_id") != assistance[0].branch.organization_id or context.get("branch_id") != assistance[0].branch_id:
+                    raise PermissionDenied("The signed report is outside this assisted clinic and branch.")
+                try:
+                    content = issued_structured_pdf(version, audience)
+                except DjangoValidationError as exc:
+                    return Response({"detail": exc.messages}, status=409)
+                audit_clean_pdf_access(actor=request.user, report_kind="diabetic_report", report_id=report.pk,
+                                       version_id=version.pk, audience=audience, context="assisted_clinic")
+                _assisted_report_audit(request, assistance, "diabetic_pdf_accessed", report, version)
+            response = HttpResponse(content, content_type="application/pdf")
+            response["Content-Disposition"] = f'inline; filename="diabetic-{audience}-report.pdf"'
+            response["Cache-Control"] = "private, no-store"
+            return response
 
         user = request.user
         attest_preview = request.query_params.get("preview") == "1"
@@ -1685,9 +1809,10 @@ class CombinedScreeningBundleView(APIView):
     permission_classes = [IsAuthenticated]
 
     @transaction.atomic
-    def get(self, request, encounter_id):
+    def get(self, request, encounter_id, grant_id=None):
         from encounters.models import ScreeningEncounter
         from uploads.access import can_access_clinical_asset
+        assistance = _assisted_diabetic_scope(request, grant_id, encounter_id, action="read")
         encounter = get_object_or_404(
             ScreeningEncounter.objects.select_related(
                 "patient__assigned_clinic", "patient__assigned_branch", "service_branch",
@@ -1698,6 +1823,8 @@ class CombinedScreeningBundleView(APIView):
         audience = str(request.query_params.get("report_format") or "patient").lower()
         if audience not in {"patient", "clinician"}:
             return Response({"detail": "Report format must be patient or clinician."}, status=400)
+        if assistance and audience != "clinician":
+            raise PermissionDenied("Assisted read access is for the clinician bundle.")
         diabetic = StructuredReport.objects.select_for_update(of=("self",)).select_related(
             "issued_version", "hospital_released_version",
         ).filter(encounter=encounter).first()
@@ -1713,7 +1840,7 @@ class CombinedScreeningBundleView(APIView):
             return Response({"detail": "Both finalized report components are required."}, status=409)
         user_org = get_user_organization(request.user)
         referral = getattr(encounter, "hospital_referral", None)
-        is_hospital = bool(user_org and user_org.organization_type == "hospital")
+        is_hospital = bool(not assistance and user_org and user_org.organization_type == "hospital")
         if is_hospital:
             roles = set(request.user.groups.values_list("name", flat=True))
             if (
@@ -1729,6 +1856,14 @@ class CombinedScreeningBundleView(APIView):
             ):
                 raise PermissionDenied("The exact combined report versions have not been released.")
             screening_version = screening.hospital_released_version
+        elif assistance:
+            grant = assistance[0]
+            if not screening.issued_at or not financial_clean_pdf_ready(encounter) or not targeted_clean_pdf_ready(screening):
+                return Response({"detail": "Both signed components require release clearance."}, status=409)
+            for context in (diabetic.issued_version.responsibility_snapshot, screening.finalized_version.clinician_snapshot):
+                if context.get("clinic_id") != grant.branch.organization_id or context.get("branch_id") != grant.branch_id:
+                    raise PermissionDenied("Both signed components must belong to this assisted clinic and branch.")
+            screening_version = screening.finalized_version
         else:
             if not can_access_clinical_asset(
                 request.user, encounter=encounter, organization=organization, branch=branch
@@ -1750,9 +1885,12 @@ class CombinedScreeningBundleView(APIView):
         audit_clean_pdf_access(
             actor=request.user, report_kind="combined_report_bundle", report_id=encounter.pk,
             version_id=screening_version.pk, audience=audience,
-            context="hospital" if is_hospital else "internal",
+            context="assisted_clinic" if assistance else "hospital" if is_hospital else "internal",
             diabetic_version_id=diabetic_version.pk,
         )
+        if assistance:
+            audit_assisted_access(assistance[0], request.user, "combined_pdf_accessed", encounter_id=encounter.pk,
+                                  diabetic_version_id=diabetic_version.pk, targeted_version_id=screening_version.pk)
         output = BytesIO()
         writer.write(output)
         response = HttpResponse(output.getvalue(), content_type="application/pdf")

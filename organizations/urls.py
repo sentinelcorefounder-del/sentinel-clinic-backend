@@ -17,7 +17,8 @@ from .staff import OrganizationStaffListCreateView, OrganizationStaffDetailView
 from .assisted_access import AssistedClinicWorkspaceView, ClinicAssistanceGrantView
 from reports.views import (
     AssistedTargetedPDFView, EyeHealthScreeningFinalizeView, EyeHealthScreeningPreviewView,
-    EyeHealthScreeningReportView,
+    EyeHealthScreeningReportView, StructuredReportDetailView, StructuredReportListCreateView,
+    StructuredReportPDFView, CombinedScreeningBundleView, clinic_issue_report, submit_report_to_ops,
 )
 from encounters.views import OcularDiagnosticAssessmentDetailView, OcularDiagnosticAssessmentPDFView
 
@@ -32,6 +33,12 @@ urlpatterns = [
     path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/targeted/<int:pk>/pdf/", AssistedTargetedPDFView.as_view(), name="assisted-targeted-pdf"),
     path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/ocular/", OcularDiagnosticAssessmentDetailView.as_view(), name="assisted-ocular-report"),
     path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/ocular/pdf/", OcularDiagnosticAssessmentPDFView.as_view(), name="assisted-ocular-pdf"),
+    path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/diabetic/", StructuredReportListCreateView.as_view(), name="assisted-diabetic-list"),
+    path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/diabetic/<int:pk>/", StructuredReportDetailView.as_view(), name="assisted-diabetic-detail"),
+    path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/diabetic/<int:pk>/pdf/", StructuredReportPDFView.as_view(), name="assisted-diabetic-pdf"),
+    path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/diabetic/<int:pk>/clinic-issue/", clinic_issue_report, name="assisted-diabetic-issue"),
+    path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/diabetic/<int:pk>/submit-to-ops/", submit_report_to_ops, name="assisted-diabetic-submit"),
+    path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/combined/pdf/", CombinedScreeningBundleView.as_view(), name="assisted-combined-pdf"),
     path("", OrganizationListView.as_view(), name="organization-list"),
     path("me/capabilities/", MyOrganizationCapabilityProfileView.as_view(), name="my-organization-capabilities"),
     path("me/notifications/", MyPartnerNotificationListView.as_view(), name="my-partner-notifications"),

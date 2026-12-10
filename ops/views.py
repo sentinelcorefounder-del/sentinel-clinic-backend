@@ -14,6 +14,7 @@ from django.utils import timezone
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
 from rest_framework import generics, status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -850,6 +851,8 @@ class OpsReportApproveView(OpsOnlyMixin, APIView):
                         status=status.HTTP_409_CONFLICT,
                     )
                 version = report.submitted_version
+                if report.signed_by_id == request.user.pk and version.responsibility_snapshot.get("assisted_grant_id"):
+                    raise PermissionDenied("An assisted report signer cannot also approve the submitted report.")
                 previous_status = report.report_status
                 issued_time = timezone.now()
                 report.report_status = "issued"

@@ -54,7 +54,7 @@ def _strict_branch_access(user, branch):
     ).exists()
 
 
-def clinical_authority(user, report):
+def clinical_authority(user, report, *, assistance=None):
     if not user or not user.is_authenticated:
         raise PermissionDenied("Exact retinal clinical authority is required.")
     authority = exact_clinical_authority(user)
@@ -62,6 +62,12 @@ def clinical_authority(user, report):
         raise PermissionDenied("Exact optometrist or qualified retinal-reviewer authority is required.")
     clinic = report.patient.assigned_clinic
     branch = report.encounter.service_branch or report.patient.assigned_branch
+    if assistance:
+        grant, encounter, _ = assistance
+        if (report.encounter_id != encounter.pk or report.patient_id != encounter.patient_id
+                or not branch or branch.pk != grant.branch_id or not clinic or clinic.pk != grant.branch.organization_id):
+            raise PermissionDenied("The report is outside the assisted encounter scope.")
+        return authority, clinic, branch
     organization = getattr(getattr(user, "organization_link", None), "organization", None)
     if not clinic or not organization or organization.pk != clinic.pk:
         raise PermissionDenied("The clinician is outside the performing clinic.")
@@ -85,8 +91,13 @@ def _text(value):
     return (value or "").strip()
 
 
-def accept_responsibility(*, user, report, clinician_name, professional_role, registration_number, reason=""):
-    authority, clinic, branch = clinical_authority(user, report)
+def accept_responsibility(*, user, report, clinician_name, professional_role, registration_number, reason="", assistance=None):
+    authority, clinic, branch = clinical_authority(user, report, assistance=assistance)
+    if assistance:
+        profile = verified_profile_credentials(user, authority)
+        clinician_name, professional_role, registration_number = (
+            profile["signature_name"], profile["professional_role"], profile["registration_number"],
+        )
     credentials = normalized_professional_credentials(
         clinician_name=clinician_name,
         professional_role=professional_role,
@@ -126,8 +137,8 @@ def accept_responsibility(*, user, report, clinician_name, professional_role, re
     return responsibility, authority, responsibility_changed
 
 
-def require_responsible_clinician(user, report, *, lock=True):
-    authority, clinic, branch = clinical_authority(user, report)
+def require_responsible_clinician(user, report, *, lock=True, assistance=None):
+    authority, clinic, branch = clinical_authority(user, report, assistance=assistance)
     responsibilities = ReportClinicalResponsibility.objects.filter(report=report)
     if lock:
         responsibilities = responsibilities.select_for_update()
@@ -220,8 +231,12 @@ def structured_preview_evidence(report, user):
     ]
 
 
-def require_structured_preview(request, report):
-    if request.session.get(f"structured_preview:{report.pk}") != structured_preview_evidence(report, request.user):
+def structured_preview_key(report, assistance):
+    return f"assisted-diabetic-preview:{assistance[0].pk}:{report.pk}" if assistance else f"structured_preview:{report.pk}"
+
+
+def require_structured_preview(request, report, assistance=None):
+    if request.session.get(structured_preview_key(report, assistance)) != structured_preview_evidence(report, request.user):
         raise ValidationError({"detail": "Save and preview the current diabetic report before signing."})
 
 
@@ -229,11 +244,14 @@ def latest_version(report):
     return report.versions.order_by("-version_number").first()
 
 
-def create_version_if_changed(*, report, editor, responsibility, purpose, correction_note=""):
+def create_version_if_changed(*, report, editor, responsibility, purpose, correction_note="", assistance=None):
     snapshot = clinical_snapshot(report)
     checksum = snapshot_checksum(snapshot)
     previous = latest_version(report)
-    if previous and previous.checksum_sha256 == checksum:
+    attribution = responsibility_snapshot(responsibility)
+    if assistance:
+        attribution["assisted_grant_id"] = assistance[0].pk
+    if previous and previous.checksum_sha256 == checksum and (not assistance or previous.responsibility_snapshot == attribution):
         return previous, False
     version = StructuredReportVersion.objects.create(
         report=report,
@@ -241,7 +259,7 @@ def create_version_if_changed(*, report, editor, responsibility, purpose, correc
         clinical_snapshot=snapshot,
         checksum_sha256=checksum,
         editor=editor,
-        responsibility_snapshot=responsibility_snapshot(responsibility),
+        responsibility_snapshot=attribution,
         purpose=purpose,
         correction_note=_text(correction_note),
         source_version=previous,

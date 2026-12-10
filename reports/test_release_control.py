@@ -554,6 +554,63 @@ class ReleaseControlTestCase(TestCase):
         self.assertEqual(report.resubmission_count, 1)
         self.assertEqual(StructuredReport.objects.filter(encounter=self.encounter).count(), 1)
 
+    def test_assisted_diabetic_signing_preserves_independent_ops_review(self):
+        from datetime import timedelta
+        from consents.models import ConsentRecord
+        from django.utils import timezone
+
+        clinician = self.make_user("assisted-diabetic", "sentinel_ops", None)
+        clinician.groups.add(Group.objects.get(name="optometrist"))
+        UserSecurityProfile.objects.create(user=clinician, is_internal_sentinel_staff=True)
+        ClinicalProfessionalProfile.objects.create(
+            user=clinician, display_name="Synthetic Assisted Diabetic Clinician", professional_role="Optometrist",
+            registration_number="SYN-ASSIST-DIABETIC", is_verified=True,
+        )
+        ConsentRecord.objects.create(
+            consent_id="ASSISTED-DIABETIC-CONSENT", patient=self.patient, encounter=self.encounter,
+            consent_type="data_sharing", consent_status="granted", consent_date=timezone.localdate(),
+        )
+        self.client.force_authenticate(self.clinic_user)
+        grant = self.client.post("/api/organizations/me/assistance-grants/", {
+            "branch": self.branch.pk, "grantee": clinician.username, "purpose": "Synthetic delegated diabetic reporting",
+            "expires_at": (timezone.now() + timedelta(hours=1)).isoformat(),
+            "can_draft_reports": True, "can_sign_reports": True,
+        }, format="json")
+        self.assertEqual(grant.status_code, 201, grant.data)
+        grant_id = grant.data["id"]
+        path = f"/api/organizations/assisted-workspace/{grant_id}/encounters/{self.encounter.pk}/diabetic/"
+        assistant = APIClient()
+        assistant.force_authenticate(clinician)
+        created = assistant.post(path, {
+            "encounter": self.encounter.pk, "patient": self.patient.pk, "review_date": date.today().isoformat(),
+            "ungradable": True, "urgency_outcome": "image_retake", "clinician_name": "Untrusted value",
+        }, format="json")
+        self.assertEqual(created.status_code, 201, created.data)
+        report_id = created.data["id"]
+        saved = assistant.patch(f"{path}{report_id}/", {
+            "expected_version": created.data["lock_version"], "recommendation": "Synthetic follow-up",
+        }, format="json")
+        self.assertEqual(saved.status_code, 200, saved.data)
+        data = {"expected_version": saved.data["lock_version"], "signoff_confirmed": True}
+        submit = f"{path}{report_id}/submit-to-ops/"
+        self.assertEqual(assistant.post(submit, data, format="json").status_code, 400)
+        self.assertEqual(assistant.get(f"{path}{report_id}/pdf/", {"preview": "1", "report_format": "patient"}).status_code, 200)
+        self.assertEqual(assistant.post(submit, data, format="json").status_code, 400)
+        preview = assistant.get(f"{path}{report_id}/pdf/", {"preview": "1", "report_format": "clinician"})
+        self.assertEqual(preview.status_code, 200)
+        result = assistant.post(submit, data, format="json")
+        self.assertEqual(result.status_code, 200, result.data)
+        report = StructuredReport.objects.get(pk=report_id)
+        self.assertEqual(report.signed_by_id, clinician.pk)
+        self.assertEqual(report.signer_registration_number, "SYN-ASSIST-DIABETIC")
+        self.assertEqual(report.submitted_version.responsibility_snapshot["assisted_grant_id"], grant_id)
+        self.assertEqual(assistant.post(f"/api/ops/reports/{report_id}/approve/", {
+            "expected_version": report.lock_version, "submitted_version": report.submitted_version_id,
+        }, format="json").status_code, 403)
+        self.assertEqual(self.issue(report).status_code, 200)
+        self.assertEqual(assistant.get(f"{path}{report_id}/pdf/").status_code, 409)
+        self.assertTrue(OpsAuditLog.objects.filter(actor=clinician, action="assisted_clinic_diabetic_report_signed").exists())
+
     def test_clinic_managed_issuance_still_requires_controlled_release(self):
         profile, _ = OrganizationProfile.objects.get_or_create(organization=self.clinic)
         profile.electronic_signature_required = True

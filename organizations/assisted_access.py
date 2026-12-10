@@ -16,6 +16,7 @@ from consents.models import ConsentRecord
 from encounters.models import ScreeningEncounter
 from ops.models import OpsAuditLog
 from reports.permissions import has_internal_ops_authority
+from reports.findings_library import DIABETIC_FINDINGS, DIABETIC_FINDINGS_VERSION, findings_catalogue
 from users.clinical_authority import exact_clinical_authority
 from .models import AssistedClinicGrant, OrganizationBranch
 from .staff import CLINIC_ADMIN_ROLES
@@ -200,6 +201,11 @@ class AssistedClinicWorkspaceView(APIView):
                 "patient_reference": encounter.patient.patient_id,
                 "includes_targeted": encounter.includes_eye_health_screening,
                 "includes_ocular": encounter.includes_ocular_diagnostics,
+                "includes_diabetic": encounter.includes_diabetic_screening,
+                "workflow_route": encounter.workflow_route,
+                "patient_id": encounter.patient_id,
+                "diabetic_findings_catalogue": findings_catalogue(DIABETIC_FINDINGS_VERSION, DIABETIC_FINDINGS)
+                if encounter.includes_diabetic_screening else None,
                 "measurements": {
                     "right": {
                         "unaided": encounter.right_unaided_va, "corrected": encounter.right_corrected_pinhole_va,
@@ -213,7 +219,7 @@ class AssistedClinicWorkspaceView(APIView):
                     },
                 },
             }
-            if encounter.includes_eye_health_screening or encounter.includes_ocular_diagnostics:
+            if encounter.includes_eye_health_screening or encounter.includes_ocular_diagnostics or encounter.includes_diabetic_screening:
                 images, investigations = assisted_evidence(encounter, grant)
                 data["encounter"].update(
                     uploads=list(images.values("id", "eye_laterality", "image_type")),
