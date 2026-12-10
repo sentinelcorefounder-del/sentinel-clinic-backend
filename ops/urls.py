@@ -10,7 +10,7 @@ from .identity_views import (
 from .clinical_reports import (
     OpsClinicalReportQueueView, OpsEyeHealthReportDetailView, OpsOcularAmendmentDecisionView, OpsOcularReportDetailView,
     OpsOcularAmendmentReleaseView,
-    OpsTargetedAmendmentDecisionView,
+    OpsTargetedAmendmentDecisionView, OpsTargetedAmendmentReleaseView,
 )
 from .views import (
     OpsDashboardView,
@@ -63,9 +63,10 @@ urlpatterns = [
     path("clinical-reports/", OpsClinicalReportQueueView.as_view()),
     path("clinical-reports/eye-health/<int:pk>/", OpsEyeHealthReportDetailView.as_view()),
     path("clinical-reports/eye-health/<int:identifier>/amendment-decision/", OpsTargetedAmendmentDecisionView.as_view()),
+    path("clinical-reports/eye-health/<int:identifier>/amendment-release/", OpsTargetedAmendmentReleaseView.as_view()),
     path("clinical-reports/ocular/<int:encounter_id>/", OpsOcularReportDetailView.as_view()),
     path("clinical-reports/ocular/<int:identifier>/amendment-decision/", OpsOcularAmendmentDecisionView.as_view()),
-    path("clinical-reports/ocular/<int:encounter_id>/amendment-release/", OpsOcularAmendmentReleaseView.as_view()),
+    path("clinical-reports/ocular/<int:identifier>/amendment-release/", OpsOcularAmendmentReleaseView.as_view()),
     path("reports/<int:pk>/", OpsReportDetailView.as_view()),
     path("reports/<int:pk>/return/", OpsReportReturnView.as_view()),
     path("reports/<int:pk>/approve/", OpsReportApproveView.as_view()),

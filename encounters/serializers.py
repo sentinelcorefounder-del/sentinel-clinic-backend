@@ -252,10 +252,16 @@ class ScreeningEncounterSerializer(serializers.ModelSerializer):
             targeted_status = "correction_in_progress"
         else:
             targeted_status = targeted.status if targeted else "not_started"
+        targeted_amendment = None
+        if targeted and targeted.amendment_request_id:
+            targeted_amendment = "awaiting_independent_review" if targeted.amendment_candidate_id else "amendment_draft"
+        elif targeted and targeted.hospital_released_version_id and targeted.hospital_released_version_id != targeted.finalized_version_id:
+            targeted_amendment = "awaiting_hospital_redistribution"
         return {
             "overall": encounter.screening_status,
             "diabetic": diabetic.report_status if diabetic else "no_separate_report",
             "targeted": targeted_status,
+            "targeted_amendment": targeted_amendment,
         }
 
     def get_clinical_activity(self, encounter):

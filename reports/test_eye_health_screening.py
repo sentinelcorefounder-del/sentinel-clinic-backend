@@ -419,6 +419,77 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         self.client.force_authenticate(hospital_user)
         allowed = self.client.get(f"/api/reports/eye-health/{report.pk}/pdf/?report_format=clinician")
         self.assertEqual(allowed.status_code, 200)
+        from unittest.mock import patch
+        from ops.models import OpsAuditLog
+        from organizations.models import PartnerNotification
+
+        original = report.finalized_version
+        correction_url = f"/api/reports/eye-health/{report.pk}/correction/"
+        self.client.force_authenticate(self.optometrist)
+        requested = self.client.post(correction_url, {
+            "expected_version": report.lock_version, "request_amendment": True, "reason": "Correct released clinical advice",
+        }, format="json")
+        self.assertEqual(requested.status_code, 202, requested.data)
+        reviewer = self.make_user("eye-replacement-reviewer", {"sentinel_ops", "reviewer"}, profile=True)
+        UserSecurityProfile.objects.create(user=reviewer, is_internal_sentinel_staff=True)
+        review_client = APIClient()
+        review_client.force_authenticate(reviewer)
+        review_base = f"/api/ops/clinical-reports/eye-health/{report.pk}/"
+        accepted = review_client.post(f"{review_base}amendment-decision/", {
+            "amendment_request_id": requested.data["amendment_request_id"], "expected_version": original.pk,
+            "decision": "approved", "reason": "Clinical amendment is justified",
+        }, format="json")
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        opened = self.client.post(correction_url, {
+            "expected_version": report.lock_version, "open_approved_amendment": True,
+        }, format="json")
+        self.assertEqual(opened.status_code, 200, opened.data)
+        report = self.preview_and_finalize(self.save_draft(advice="Corrected advice for redistribution."))
+        candidate = report.amendment_candidate
+        self.assertEqual(report.finalized_version_id, original.pk)
+        self.assertEqual(candidate.source_version_id, original.pk)
+        from encounters.serializers import ScreeningEncounterSerializer
+        combined_projection = ScreeningEncounter.objects.get(pk=self.encounter.pk)
+        combined_projection.programme = "combined_assessment"
+        progress = ScreeningEncounterSerializer().get_combined_progress(combined_projection)
+        self.assertEqual(progress["targeted"], "finalized")
+        self.assertEqual(progress["targeted_amendment"], "awaiting_independent_review")
+        queue = review_client.get("/api/ops/clinical-reports/", {"status": "amendment_review"})
+        self.assertTrue(any(row["kind"] == "eye_health" and row["id"] == report.pk for row in queue.data))
+        release_url = f"{review_base}amendment-release/"
+        release_payload = {"candidate_version": candidate.pk, "decision": "issue", "reason": "Verified corrected signed advice"}
+        self.assertEqual(review_client.post(release_url, release_payload, format="json").status_code, 409)
+        preview = review_client.get(release_url, {"candidate_version": candidate.pk})
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(hashlib.sha256(preview.content).hexdigest(), candidate.audience_artifacts["clinician"]["sha256"])
+        issued = review_client.post(release_url, release_payload, format="json")
+        self.assertEqual(issued.status_code, 200, issued.data)
+        report.refresh_from_db()
+        self.assertEqual(report.finalized_version_id, candidate.pk)
+        self.assertEqual(report.hospital_released_version_id, original.pk)
+        combined_projection.refresh_from_db()
+        combined_projection.programme = "combined_assessment"
+        self.assertEqual(ScreeningEncounterSerializer().get_combined_progress(combined_projection)["targeted_amendment"], "awaiting_hospital_redistribution")
+        self.client.force_authenticate(hospital_user)
+        pdf_url = f"/api/reports/eye-health/{report.pk}/pdf/?report_format=clinician"
+        self.assertEqual(self.client.get(pdf_url).content, allowed.content)
+        with patch("finance.services.capture_finance_for_hospital_publication") as capture:
+            redistributed = review_client.post(f"/api/reports/eye-health/{report.pk}/release-hospital/", {}, format="json")
+            self.assertEqual(redistributed.status_code, 200, redistributed.data)
+            capture.assert_not_called()
+        self.assertEqual(hashlib.sha256(self.client.get(pdf_url).content).hexdigest(), candidate.audience_artifacts["clinician"]["sha256"])
+        self.assertTrue(OpsAuditLog.objects.filter(
+            action="targeted_report_released", metadata__report_version_id=candidate.pk,
+            metadata__previous_version_id=original.pk, metadata__hospital_id=self.hospital.pk,
+            metadata__is_amendment_redistribution=True,
+        ).exists())
+        self.assertTrue(PartnerNotification.objects.filter(
+            recipient=hospital_user, entity_type="targeted_report_version", entity_id=str(candidate.pk),
+        ).exists())
+        self.client.force_authenticate(self.optometrist)
+        superseded = self.client.get(pdf_url, {"report_format": "clinician", "superseded_version": original.pk})
+        self.assertEqual(superseded.status_code, 200)
+        self.assertEqual(superseded.content, allowed.content)
 
     def test_controlled_correction_preserves_first_version(self):
         report = self.preview_and_finalize(self.save_draft())

@@ -94,6 +94,34 @@ def withdraw_amendment(*, amendment, actor, reason):
     )
 
 
+def record_amendment_baseline(amendment, report, serializer, actor, *, additional_fields=()):
+    baseline = {
+        name: getattr(report, name)
+        for name, field in serializer.fields.items()
+        if not field.read_only
+    }
+    baseline.update({name: getattr(report, name) for name in additional_fields})
+    record_patient_event(
+        patient=amendment.patient, event_key=f"{amendment.source_type}-amendment-opened:{amendment.pk}",
+        category="report", event_type="report_amendment_opened", title="Report amendment draft opened",
+        source_type=amendment.source_type, source_id=amendment.source_id, encounter_id=amendment.encounter_id,
+        actor=actor, organization=amendment.organization, visibility="clinic_ops",
+        metadata={"draft_baseline": baseline},
+    )
+
+
+def restore_amendment_baseline(amendment, report):
+    opened = PatientTimelineEvent.objects.filter(event_key=f"{amendment.source_type}-amendment-opened:{amendment.pk}").first()
+    if not opened or report.amendment_request_id != amendment.pk:
+        raise AmendmentConflict("The active amendment draft baseline is unavailable.")
+    baseline = opened.metadata["draft_baseline"]
+    for field, value in baseline.items():
+        setattr(report, field, value)
+    report.amendment_request = None
+    report.amendment_candidate = None
+    return [*baseline, "amendment_request", "amendment_candidate"]
+
+
 def record_amendment_decision(*, amendment, reviewer, original_signer_id, decision, reason):
     if not can_decide_amendment(reviewer, amendment, original_signer_id):
         raise PermissionDenied("An independent verified clinical reviewer is required.")

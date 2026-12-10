@@ -826,7 +826,10 @@ def finalize_screening_report(report, *, user, expected_version, signoff_confirm
         "encounter__patient__assigned_clinic", "encounter__service_branch"
     ).get(pk=report.pk)
     authority, clinic, branch = require_eye_health_authority(user, report.encounter)
-    if report.status == report.Status.FINALIZED:
+    amendment_draft = bool(report.amendment_request_id and not report.amendment_candidate_id)
+    if report.status == report.Status.FINALIZED and not amendment_draft:
+        if report.amendment_candidate_id:
+            return report.amendment_candidate
         return report.finalized_version
     if report.lock_version != expected_version:
         raise ValidationError("This assessment report changed after it was loaded.")
@@ -845,6 +848,11 @@ def finalize_screening_report(report, *, user, expected_version, signoff_confirm
     now = timezone.now()
     snapshot = dict(snapshot)
     snapshot["signed_at"] = now.isoformat()
+    if amendment_draft:
+        issued = report.finalized_version.clinical_snapshot
+        if all(issued.get(field) == value for field, value in snapshot.items() if field not in {"signed_at", "clinician"}):
+            raise ValidationError("Save a clinical correction before signing an amendment.")
+        snapshot.update(source_version_id=report.finalized_version_id, amendment_request_id=report.amendment_request_id)
     checksum = hashlib.sha256(
         json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -860,12 +868,19 @@ def finalize_screening_report(report, *, user, expected_version, signoff_confirm
         report=report, version_number=version_number,
         clinical_snapshot=snapshot, checksum_sha256=checksum,
         clinician_snapshot=clinician, attachment_manifest=manifest, editor=user,
-        purpose="correction" if report.correction_source_version_id else "initial",
-        correction_note=report.correction_reason,
-        source_version=report.correction_source_version,
+        purpose="correction" if amendment_draft or report.correction_source_version_id else "initial",
+        correction_note=report.amendment_request.metadata["reason"] if amendment_draft else report.correction_reason,
+        source_version=report.finalized_version if amendment_draft else report.correction_source_version,
         audience_artifacts=artifacts, pdf_object_key=patient_pdf["key"],
         pdf_checksum_sha256=patient_pdf["sha256"], pdf_size=patient_pdf["size"],
     )
+    if amendment_draft:
+        report.amendment_candidate = version
+        report.lock_version += 1
+        report.preview_checksum = ""
+        report.previewed_at = None
+        report.save(update_fields=["amendment_candidate", "lock_version", "preview_checksum", "previewed_at", "updated_at"])
+        return version
     requires_ops = bool(report.encounter.hospital_referral_id)
     report.status = report.Status.FINALIZED
     report.finalized_version = version

@@ -53,7 +53,7 @@ class EyeHealthScreeningReportSerializer(serializers.ModelSerializer):
             "selected_ocular_investigation_ids",
             "status", "previewed_at", "lock_version", "finalized_version",
             "finalized_version_detail", "professional_defaults", "created_at", "updated_at",
-            "correction_source_version",
+            "correction_source_version", "amendment_request", "amendment_candidate",
             "review_status", "submitted_to_ops_at", "submitted_to_ops_by",
             "ops_reviewed_at", "ops_reviewed_by", "ops_review_note",
             "signed_at", "signed_by", "issued_at", "issued_by",
@@ -63,7 +63,7 @@ class EyeHealthScreeningReportSerializer(serializers.ModelSerializer):
         read_only_fields = [
             "encounter", "status", "previewed_at", "lock_version", "finalized_version",
             "finalized_version_detail", "professional_defaults", "created_at", "updated_at",
-            "correction_source_version", "generated_suggestion",
+            "correction_source_version", "generated_suggestion", "amendment_request", "amendment_candidate",
             "review_status", "submitted_to_ops_at", "submitted_to_ops_by",
             "ops_reviewed_at", "ops_reviewed_by", "ops_review_note",
             "signed_at", "signed_by", "issued_at", "issued_by",

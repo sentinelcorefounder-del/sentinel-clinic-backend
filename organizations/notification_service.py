@@ -14,6 +14,7 @@ def notify_organization(
     *, organization, notification_type, title, message, action_path,
     deduplication_key, level="info", entity_type="", entity_id="",
     email_subject="", email_message="",
+    recipient_roles=None,
 ):
     if organization is None:
         return 0
@@ -21,6 +22,8 @@ def notify_organization(
     recipients = organization.user_links.select_related("user").filter(
         user__is_active=True
     )
+    if recipient_roles is not None:
+        recipients = recipients.filter(user__groups__name__in=recipient_roles).distinct()
     created = 0
     for link in recipients:
         _notification, was_created = PartnerNotification.objects.get_or_create(

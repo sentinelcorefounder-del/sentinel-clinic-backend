@@ -19,11 +19,15 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from audit.services import record_patient_event
+from audit.models import PatientTimelineEvent
 from common.tenant import get_user_organization
 from organizations.models import OrganizationProfile
 from organizations.services.branches import accessible_branch_ids
 from uploads.models import ImageUpload
-from .amendments import amendment_decision, amendment_requests, request_formal_amendment, targeted_requires_amendment, withdraw_amendment
+from .amendments import (
+    amendment_decision, amendment_requests, amendment_withdrawal, record_amendment_baseline,
+    request_formal_amendment, restore_amendment_baseline, targeted_requires_amendment, withdraw_amendment,
+)
 from .models import (
     EyeHealthScreeningReport, HistoricalReportDocument, ReportClinicalResponsibility,
     StructuredReport, ReportStatusEvent,
@@ -64,7 +68,7 @@ from .referral_linking import (
     sync_report_to_local_hospital_referral,
 )
 from .release_control import is_report_released_to_hospital
-from .distribution import audit_clean_pdf_access, structured_clean_pdf_ready, targeted_clean_pdf_ready
+from .distribution import audit_clean_pdf_access, financial_clean_pdf_ready, structured_clean_pdf_ready, targeted_clean_pdf_ready
 from .permissions import has_internal_ops_authority
 
 
@@ -1079,7 +1083,7 @@ class EyeHealthScreeningReportView(APIView):
         _created = report is None
         if report is None:
             report = EyeHealthScreeningReport.objects.create(encounter=encounter)
-        if report.status == report.Status.FINALIZED:
+        if report.status == report.Status.FINALIZED and (not report.amendment_request_id or report.amendment_candidate_id):
             return Response({"detail": "The finalized assessment report is immutable."}, status=409)
         supplied_version = request.data.get("expected_version")
         if not _created:
@@ -1175,6 +1179,30 @@ class EyeHealthScreeningCorrectionView(APIView):
         )
         require_eye_health_authority(request.user, report.encounter)
         reason = str(request.data.get("reason") or "").strip()
+        if request.data.get("open_approved_amendment") is True:
+            from rest_framework import serializers
+
+            revision = serializers.IntegerField(min_value=0).run_validation(request.data.get("expected_version"))
+            version = report.finalized_version
+            if not version or report.status != report.Status.FINALIZED or revision != report.lock_version:
+                return Response({"detail": "Reload the current issued report before opening an amendment."}, status=409)
+            amendment = amendment_requests("targeted", report.pk, report.encounter, version.pk).first()
+            decision = amendment_decision(amendment) if amendment else None
+            if not decision or decision.metadata["decision"] != "approved" or amendment_withdrawal(amendment):
+                return Response({"detail": "An approved amendment for this version is required."}, status=409)
+            if not version.audience_artifacts:
+                return Response({"detail": "The original signed artifacts must be bound before an amendment can open."}, status=409)
+            if not report.amendment_request_id:
+                record_amendment_baseline(
+                    amendment, report, EyeHealthScreeningReportSerializer(report), request.user,
+                    additional_fields=("generated_suggestion",),
+                )
+                report.amendment_request = amendment
+                report.preview_checksum = ""
+                report.previewed_at = None
+                report.lock_version += 1
+                report.save(update_fields=["amendment_request", "preview_checksum", "previewed_at", "lock_version", "updated_at"])
+            return Response(EyeHealthScreeningReportSerializer(report, context={"request": request}).data)
         if not reason:
             return Response({"detail": "A correction reason is required."}, status=400)
         if (
@@ -1203,6 +1231,12 @@ class EyeHealthScreeningCorrectionView(APIView):
                 withdrawal = withdraw_amendment(amendment=amendment, actor=request.user, reason=reason)
                 if withdrawal.metadata["reason"] != reason:
                     return Response({"detail": "A different withdrawal is already recorded."}, status=409)
+                if report.amendment_request_id == amendment.pk:
+                    fields = restore_amendment_baseline(amendment, report)
+                    report.preview_checksum = ""
+                    report.previewed_at = None
+                    report.lock_version += 1
+                    report.save(update_fields=[*fields, "preview_checksum", "previewed_at", "lock_version", "updated_at"])
                 return Response({"amendment_request_id": amendment.pk, "status": "withdrawn"})
             amendment = request_formal_amendment(
                 report_kind="targeted", report_id=report.pk, encounter=report.encounter, version=version,
@@ -1361,6 +1395,31 @@ class EyeHealthScreeningPDFView(APIView):
         user_org = get_user_organization(request.user)
         referral = getattr(encounter, "hospital_referral", None)
         is_hospital = bool(user_org and user_org.organization_type == "hospital")
+        superseded = request.query_params.get("superseded_version")
+        if superseded is not None:
+            from rest_framework import serializers
+
+            require_eye_health_authority(request.user, encounter)
+            if not report.finalized_version_id or not targeted_clean_pdf_ready(report):
+                return Response({"detail": "Superseded reports require current release clearance."}, status=409)
+            source_id = serializers.IntegerField(min_value=1).run_validation(superseded)
+            source = get_object_or_404(report.versions, pk=source_id, version_number__lt=report.finalized_version.version_number)
+            if source.clinical_snapshot.get("amendment_request_id") and not PatientTimelineEvent.objects.filter(
+                event_key=f"targeted-amendment-candidate:{source.pk}", metadata__decision="issued",
+            ).exists():
+                raise Http404("Issued historical version not found.")
+            try:
+                content = issued_screening_pdf(source, audience)
+            except DjangoValidationError as exc:
+                return Response({"detail": exc.messages}, status=409)
+            audit_clean_pdf_access(
+                actor=request.user, report_kind="targeted_report", report_id=report.pk,
+                version_id=source.pk, audience=audience, context="superseded_clinical_audit",
+            )
+            response = HttpResponse(content, content_type="application/pdf")
+            response["Content-Disposition"] = f'inline; filename="{encounter.encounter_id}-v{source.version_number}-superseded-{audience}.pdf"'
+            response["Cache-Control"] = "private, no-store"
+            return response
         if is_hospital:
             roles = set(request.user.groups.values_list("name", flat=True))
             if not referral or referral.source_hospital_id != user_org.id or not roles.intersection({"hospital_admin", "hospital_clinician"}):
@@ -1429,11 +1488,17 @@ class EyeHealthScreeningReleaseView(APIView):
                 {"detail": "This clinician-signed targeted report requires Sentinel Ops approval before hospital release."},
                 status=409,
             )
-        try:
-            capture_finance_for_hospital_publication(report.encounter, actor=request.user)
-        except DjangoValidationError as exc:
-            detail = (getattr(exc, "messages", None) or [str(exc)])[0]
-            return Response({"detail": detail, "code": "PAYMENT_REQUIRED"}, status=402)
+        is_amendment = bool(report.finalized_version.clinical_snapshot.get("amendment_request_id"))
+        previous_release = report.hospital_released_version_id
+        if is_amendment:
+            if not financial_clean_pdf_ready(report.encounter):
+                return Response({"detail": "The replacement requires existing financial clearance.", "code": "PAYMENT_REQUIRED"}, status=402)
+        else:
+            try:
+                capture_finance_for_hospital_publication(report.encounter, actor=request.user)
+            except DjangoValidationError as exc:
+                detail = (getattr(exc, "messages", None) or [str(exc)])[0]
+                return Response({"detail": detail, "code": "PAYMENT_REQUIRED"}, status=402)
         report.hospital_released_version = report.finalized_version
         report.hospital_released_at = timezone.now()
         report.hospital_released_by = request.user
@@ -1452,8 +1517,23 @@ class EyeHealthScreeningReleaseView(APIView):
                 "hospital_id": referral.source_hospital_id,
                 "referral_id": referral.pk,
                 "report_version_id": report.hospital_released_version_id,
+                "previous_version_id": previous_release,
+                "is_amendment_redistribution": is_amendment and bool(previous_release),
             },
         )
+        if is_amendment and previous_release:
+            from organizations.notification_service import notify_organization
+
+            notify_organization(
+                organization=referral.source_hospital,
+                notification_type="report_amendment",
+                title="Corrected clinical report available",
+                message="A corrected report is available in the hospital reports register.",
+                action_path="/hospital/reports",
+                deduplication_key=f"targeted-amendment-released:{report.hospital_released_version_id}",
+                entity_type="targeted_report_version", entity_id=report.hospital_released_version_id,
+                recipient_roles={"hospital_admin", "hospital_clinician"},
+            )
         return Response({
             "detail": "Targeted report released to the original referring hospital.",
             "version": report.hospital_released_version_id,

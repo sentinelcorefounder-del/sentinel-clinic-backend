@@ -478,6 +478,9 @@ class StructuredReportVersion(models.Model):
 
 
 class EyeHealthScreeningReport(models.Model):
+    amendment_request = models.ForeignKey("audit.PatientTimelineEvent", null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    amendment_candidate = models.ForeignKey("EyeHealthScreeningReportVersion", null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+
     class Outcome(models.TextChoices):
         NO_IMMEDIATE_CONCERN = "no_immediate_concern", "No immediate concern identified within the areas assessed"
         ROUTINE_EXAM = "routine_eye_examination", "Routine comprehensive eye examination advised"
