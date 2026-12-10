@@ -471,6 +471,13 @@ class OpsAmendmentReleaseView(APIView):
             assessment.amendment_request = None
             fields.extend(["amendment_request", *self.promote(assessment, candidate, request.user)])
         assessment.save(update_fields=list(dict.fromkeys(fields)))
+        if issuing:
+            from reports.patient_redistribution import track_patient_correction
+
+            track_patient_correction(
+                encounter=encounter, pathway=self.report_kind, previous_version=issued_version.pk,
+                replacement_version=candidate.pk, actor=request.user, clinic=amendment.organization,
+            )
         return Response({"issued_version": candidate.pk if issuing else issued_version.pk, "decision": data["decision"]})
 
 

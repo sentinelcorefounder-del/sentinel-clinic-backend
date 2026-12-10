@@ -217,6 +217,10 @@ class ReleaseControlTestCase(TestCase):
         )
 
     def test_patient_delivery_uses_shared_clean_pdf_gate(self):
+        from django.core import mail
+
+        self.patient.email = "patient@example.test"
+        self.patient.save(update_fields=["email"])
         report = self.create_report()
         self.assertEqual(self.submit(report).status_code, 200)
         self.assertEqual(self.issue(report).status_code, 200)
@@ -234,6 +238,17 @@ class ReleaseControlTestCase(TestCase):
             format="json",
         )
         self.assertEqual(allowed.status_code, 201, getattr(allowed, "data", None))
+        denied = self.client.post("/api/reports/patient-deliveries/", {
+            "report": report.pk, "recipient": "other@example.test", "consent_confirmed": True,
+        }, format="json")
+        self.assertEqual(denied.status_code, 400)
+        send = f"/api/reports/patient-deliveries/{allowed.data['id']}/send/"
+        self.assertEqual(self.client.post(send).status_code, 200)
+        self.assertEqual(self.client.post(send).status_code, 200)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertNotIn(report.report_id, mail.outbox[0].body)
+        report.refresh_from_db()
+        self.assertIsNone(report.patient_delivered_at)
 
     def _legacy_report(self, *, status="issued", grandfathered=True, report_id="RPT-LEGACY-RC"):
         report = StructuredReport.objects.create(
@@ -605,7 +620,7 @@ class ReleaseControlTestCase(TestCase):
 
     def test_diabetic_amendment_uses_independent_review_and_keeps_previous_hospital_version_until_redistribution(self):
         import hashlib
-        from django.utils import timezone
+        from audit.models import PatientTimelineEvent
 
         report = self.create_report()
         self.assertEqual(self.submit(report).status_code, 200)
@@ -613,9 +628,14 @@ class ReleaseControlTestCase(TestCase):
         self.assertEqual(self.release(report).status_code, 200)
         report.refresh_from_db()
         original = report.issued_version
-        StructuredReport.objects.filter(pk=report.pk).update(patient_delivered_at=timezone.now())
         amendment_url = f"/api/reports/{report.pk}/amendment/"
+        delivery_url = f"/api/reports/encounter/{report.encounter_id}/patient-redistribution/"
         self.client.force_authenticate(self.clinic_user)
+        original_delivery = self.client.post(delivery_url, {
+            "pathway": "diabetic", "versions": {"diabetic": original.pk}, "channel": "in_person",
+            "recipient_confirmed": True, "consent_confirmed": True,
+        }, format="json")
+        self.assertEqual(original_delivery.status_code, 200, original_delivery.data)
         requested = self.client.post(amendment_url, {
             "action": "request", "expected_version": report.lock_version, "reason": "Review released advice",
         }, format="json")
@@ -657,6 +677,9 @@ class ReleaseControlTestCase(TestCase):
         self.assertEqual(promoted.status_code, 200, promoted.data)
         report.refresh_from_db()
         self.assertTrue(report.patient_delivery_required)
+        pending = PatientTimelineEvent.objects.get(event_type="patient_report_correction_pending", patient=report.patient)
+        self.assertEqual(pending.metadata["previous_version"], original.pk)
+        self.assertEqual(pending.metadata["replacement_version"], candidate_id)
         self.assertEqual(report.hospital_released_version_id, original.pk)
         self.client.force_authenticate(self.hospital_user)
         self.assertEqual(hashlib.sha256(self.client.get(pdf_url).content).hexdigest(), original.pdf_checksum_sha256)
@@ -665,18 +688,22 @@ class ReleaseControlTestCase(TestCase):
             capture.assert_not_called()
         self.client.force_authenticate(self.hospital_user)
         self.assertEqual(hashlib.sha256(self.client.get(pdf_url).content).hexdigest(), report.issued_version.pdf_checksum_sha256)
-        delivery_url = f"/api/reports/encounter/{report.encounter_id}/patient-redistribution/"
         delivery = {
             "pathway": "diabetic", "versions": {"diabetic": candidate_id}, "channel": "in_person",
             "recipient_confirmed": True, "consent_confirmed": True,
         }
         self.assertEqual(self.client.post(delivery_url, delivery, format="json").status_code, 403)
         self.client.force_authenticate(self.clinic_user)
+        self.assertEqual(self.client.get(delivery_url, {"pathway": "diabetic"}).data["pending"][0]["replacement_version"], candidate_id)
         stale = self.client.post(delivery_url, {**delivery, "versions": {"diabetic": original.pk}}, format="json")
         self.assertEqual(stale.status_code, 409, stale.data)
         recorded = self.client.post(delivery_url, delivery, format="json")
         self.assertEqual(recorded.status_code, 200, recorded.data)
         self.assertEqual(self.client.post(delivery_url, delivery, format="json").data, recorded.data)
+        self.assertEqual(PatientTimelineEvent.objects.filter(
+            event_type="patient_report_correction_redistributed", metadata__pending_event_id=pending.pk,
+        ).count(), 1)
+        self.assertEqual(self.client.get(delivery_url, {"pathway": "diabetic"}).data, {"pending": []})
         report.refresh_from_db()
         self.assertFalse(report.patient_delivery_required)
 

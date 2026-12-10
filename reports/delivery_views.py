@@ -1,23 +1,39 @@
 from django.conf import settings
 from django.core.mail import send_mail
+from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
+from rest_framework import serializers
 from rest_framework import status
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from common.tenant import get_user_organization
+from organizations.services.branches import accessible_branch_ids
 
 from .models import PatientReportDelivery, StructuredReport
 from .serializers import PatientReportDeliverySerializer
 from .distribution import structured_clean_pdf_ready
+from .permissions import has_internal_ops_authority
 
 
 def _user_is_ops(user):
-    if user.is_superuser:
-        return True
-    roles = set(user.groups.values_list("name", flat=True))
-    return bool({"ops_admin", "sentinel_ops", "super_admin"} & roles)
+    return has_internal_ops_authority(user)
+
+
+def _clinic_scope(user, *, report_prefix=""):
+    org = get_user_organization(user)
+    if not org or org.organization_type != "clinic":
+        raise PermissionDenied("You are not linked to a clinic.")
+    scope = Q(**{f"{report_prefix}patient__assigned_clinic": org})
+    branches = accessible_branch_ids(user, org)
+    if branches is not None:
+        scope &= Q(**{f"{report_prefix}encounter__service_branch_id__in": branches}) | Q(**{
+            f"{report_prefix}encounter__service_branch__isnull": True,
+            f"{report_prefix}patient__assigned_branch_id__in": branches,
+        })
+    return scope
 
 
 class PatientDeliveryListCreateView(APIView):
@@ -30,12 +46,7 @@ class PatientDeliveryListCreateView(APIView):
         )
 
         if not _user_is_ops(request.user):
-            org = get_user_organization(request.user)
-            if not org:
-                raise PermissionDenied("You are not linked to an organization.")
-            queryset = queryset.filter(
-                report__patient__assigned_clinic=org
-            )
+            queryset = queryset.filter(_clinic_scope(request.user, report_prefix="report__"))
 
         status_filter = (request.query_params.get("status") or "").strip()
         if status_filter:
@@ -51,10 +62,13 @@ class PatientDeliveryListCreateView(APIView):
 
     def post(self, request):
         report_id = request.data.get("report")
-        report = StructuredReport.objects.select_related(
+        reports = StructuredReport.objects.select_related(
             "patient",
             "patient__assigned_clinic",
-        ).filter(pk=report_id).first()
+        )
+        if not _user_is_ops(request.user):
+            reports = reports.filter(_clinic_scope(request.user))
+        report = reports.filter(pk=report_id).first()
 
         if not report:
             return Response(
@@ -76,29 +90,14 @@ class PatientDeliveryListCreateView(APIView):
         if report.issued_version and report.issued_version.clinical_snapshot.get("amendment_request_id"):
             return Response({"detail": "Record confirmed version-linked redistribution from the clinical report workspace."}, status=409)
 
-        if not _user_is_ops(request.user):
-            org = get_user_organization(request.user)
-            if (
-                not org
-                or report.patient.assigned_clinic_id != org.id
-            ):
-                raise PermissionDenied(
-                    "You cannot deliver this report."
-                )
-
-        recipient = (
-            request.data.get("recipient")
-            or report.patient.email
-            or ""
-        ).strip()
-
-        if not recipient:
+        recipient = serializers.EmailField().run_validation(request.data.get("recipient") or report.patient.email or "")
+        if recipient.casefold() != (report.patient.email or "").strip().casefold():
             return Response(
-                {"detail": "Patient email address is required."},
+                {"detail": "Use the email address on the patient record."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if not bool(request.data.get("consent_confirmed")):
+        if request.data.get("consent_confirmed") is not True or report.patient.consent_status != "completed":
             return Response(
                 {
                     "detail": (
@@ -127,18 +126,30 @@ class PatientDeliveryListCreateView(APIView):
 
 
 class PatientDeliverySendView(APIView):
+    @transaction.atomic
     def post(self, request, pk):
-        delivery = PatientReportDelivery.objects.select_related(
+        deliveries = PatientReportDelivery.objects.select_for_update(of=("self",)).select_related(
             "report",
             "patient",
             "report__patient__assigned_clinic",
-        ).filter(pk=pk).first()
+        )
+        if not _user_is_ops(request.user):
+            deliveries = deliveries.filter(_clinic_scope(request.user, report_prefix="report__"))
+        delivery = deliveries.filter(pk=pk).first()
 
         if not delivery:
             return Response(
                 {"detail": "Delivery record not found."},
                 status=status.HTTP_404_NOT_FOUND,
             )
+
+        if delivery.status == "sent":
+            return Response(PatientReportDeliverySerializer(delivery).data)
+        if delivery.status not in {"pending", "failed"}:
+            return Response({"detail": "This notification cannot be sent."}, status=409)
+        if (not delivery.consent_confirmed or delivery.patient.consent_status != "completed"
+                or delivery.recipient.casefold() != (delivery.patient.email or "").strip().casefold()):
+            return Response({"detail": "Current patient contact and delivery consent must be confirmed."}, status=409)
 
         if not structured_clean_pdf_ready(delivery.report):
             return Response(
@@ -148,83 +159,23 @@ class PatientDeliverySendView(APIView):
         if delivery.report.issued_version and delivery.report.issued_version.clinical_snapshot.get("amendment_request_id"):
             return Response({"detail": "Record confirmed version-linked redistribution from the clinical report workspace."}, status=409)
 
-        if not _user_is_ops(request.user):
-            org = get_user_organization(request.user)
-            if (
-                not org
-                or delivery.report.patient.assigned_clinic_id != org.id
-            ):
-                raise PermissionDenied(
-                    "You cannot send this report."
-                )
-
-        frontend_url = getattr(
-            settings,
-            "FRONTEND_URL",
-            "",
-        ).rstrip("/")
-        patient_name = (
-            f"{delivery.patient.first_name} "
-            f"{delivery.patient.last_name}"
-        ).strip()
-
-        # Secure production delivery should later use a signed one-time link.
-        # For now, the email records the action and directs the patient to
-        # contact the clinic if secure portal access is unavailable.
-        body = f"""
-Hello {patient_name},
-
-Your Sentinel retinal assessment report is ready.
-
-Report reference: {delivery.report.report_id}
-
-Please use the secure link provided by your clinic or contact the clinic if you need assistance accessing your report.
-
-{frontend_url}
-
-Thank you,
-Sentinel Health
-""".strip()
-
         try:
-            send_mail(
-                subject="Your Sentinel retinal assessment report",
-                message=body,
+            sent = send_mail(
+                subject="A message from Sentinel Health",
+                message="Please contact your clinic for a secure copy of your report.",
                 from_email=getattr(
                     settings,
                     "DEFAULT_FROM_EMAIL",
                     None,
                 ),
-                recipient_list=[delivery.recipient],
+                recipient_list=[delivery.patient.email.strip()],
                 fail_silently=False,
             )
-            delivery.status = "sent"
-            delivery.sent_by = request.user
-            delivery.sent_at = timezone.now()
-            delivery.failure_reason = ""
-            delivery.save(
-                update_fields=[
-                    "status",
-                    "sent_by",
-                    "sent_at",
-                    "failure_reason",
-                    "updated_at",
-                ]
-            )
-
-            report = delivery.report
-            report.patient_delivery_required = False
-            report.patient_delivered_at = delivery.sent_at
-            report.save(
-                update_fields=[
-                    "patient_delivery_required",
-                    "patient_delivered_at",
-                    "updated_at",
-                ]
-            )
-        except Exception as exc:
+            if sent != 1:
+                raise RuntimeError("The mail backend did not accept the notification.")
+        except Exception:
             delivery.status = "failed"
-            delivery.failure_reason = str(exc)
+            delivery.failure_reason = "The notification service could not send the message."
             delivery.save(
                 update_fields=[
                     "status",
@@ -235,11 +186,15 @@ Sentinel Health
             return Response(
                 {
                     "detail": "Patient report delivery failed.",
-                    "error": str(exc),
                 },
                 status=status.HTTP_502_BAD_GATEWAY,
             )
 
+        delivery.status = "sent"
+        delivery.sent_by = request.user
+        delivery.sent_at = timezone.now()
+        delivery.failure_reason = ""
+        delivery.save(update_fields=["status", "sent_by", "sent_at", "failure_reason", "updated_at"])
         return Response(
             PatientReportDeliverySerializer(delivery).data
         )
