@@ -839,6 +839,47 @@ class VersionedPricingAndSettlementTests(WalletEngineTests):
             user.groups.add(Group.objects.get_or_create(name=role)[0])
             UserSecurityProfile.objects.update_or_create(user=user, defaults={"is_internal_sentinel_staff": True})
 
+    def test_contract_date_gap_recovers_only_with_covering_terms(self):
+        assessment_date = self.contract.effective_from - timedelta(days=1)
+        encounter = ScreeningEncounter.objects.create(
+            encounter_id="ENC-CONTRACT-DATE-GAP", patient=self.encounter.patient,
+            encounter_date=assessment_date, originating_organization=self.organization,
+            source_type="hospital_referral", workflow_route="sentinel_managed", payment_responsibility="hospital",
+        )
+        match = EncounterFinancialRecord.objects.get(encounter=encounter)
+        self.assertEqual(match.status, match.Status.EXCEPTION)
+        self.assertIn(assessment_date.isoformat(), match.exception_reason)
+        self.assertIsNone(match.pricing_rule_id)
+        url = f"/api/finance/financial-records/{match.pk}/price/"
+        client = APIClient()
+        client.force_authenticate(self.operator)
+        self.assertEqual(client.post(url, {"force": True}, format="json").status_code, 400)
+
+        historical = PartnerContract.objects.create(
+            organization=self.organization, name="Verified prior synthetic agreement",
+            programme=self.contract.programme, status=PartnerContract.Status.ACTIVE,
+            effective_from=assessment_date - timedelta(days=30), effective_to=assessment_date,
+        )
+        prior_price = PricingRule.objects.create(
+            contract=historical, name="Verified prior tariff", service_type=self.rule.service_type,
+            source_type=self.rule.source_type, effective_from=historical.effective_from,
+            gross_amount=Decimal("12500.00"),
+        )
+        AllocationRule.objects.create(
+            pricing_rule=prior_price, beneficiary_role=AllocationRule.BeneficiaryRole.SENTINEL,
+            calculation_type=AllocationRule.CalculationType.FIXED, fixed_amount=Decimal("12500.00"),
+        )
+        recovered = client.post(url, {}, format="json")
+        self.assertEqual(recovered.status_code, 200, recovered.data)
+        match.refresh_from_db()
+        self.assertEqual(match.pricing_rule_id, prior_price.pk)
+        self.assertEqual(match.gross_amount, Decimal("12500.00"))
+        self.assertEqual(match.status, match.Status.AWAITING_PAYMENT)
+        self.assertEqual(match.encounter.encounter_date, assessment_date)
+        self.assertFalse(match.wallet_ledger_entries.exists())
+        self.record.refresh_from_db()
+        self.assertEqual(self.record.pricing_rule_id, self.rule.pk)
+
     def test_verified_direct_receipt_posts_once_without_crediting_wallet(self):
         from tempfile import TemporaryDirectory
         from django.test import override_settings

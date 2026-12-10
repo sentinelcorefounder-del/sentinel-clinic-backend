@@ -852,7 +852,6 @@ class EncounterFinancialRecordViewSet(viewsets.ReadOnlyModelViewSet):
             record = price_encounter(
                 record.encounter,
                 actor=request.user,
-                force=bool(request.data.get("force", False)),
             )
         except DjangoValidationError as exc:
             message = exc.messages if hasattr(exc, "messages") else [str(exc)]

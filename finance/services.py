@@ -844,6 +844,8 @@ def price_encounter(encounter, actor=None, force=False, contract_override=None):
 
     if record.disposition == record.Disposition.COMPLIMENTARY:
         raise ValidationError("Approved complimentary service cannot be repriced.")
+    if record.captured_at or record.settled_at:
+        raise ValidationError("Captured or settled pricing is immutable. Use the controlled finance correction workflow.")
 
     if record.status not in {
         EncounterFinancialRecord.Status.UNPRICED,
@@ -856,7 +858,10 @@ def price_encounter(encounter, actor=None, force=False, contract_override=None):
     contract = contract_override or resolve_contract(encounter)
     if contract is None:
         record.status = EncounterFinancialRecord.Status.EXCEPTION
-        record.exception_reason = "No active partner contract matched this encounter."
+        record.exception_reason = (
+            f"No active partner contract covers the assessment date {encounter.encounter_date.isoformat()}. "
+            "Finance must verify the agreement effective on that date before retrying pricing."
+        )
         record.save(update_fields=["status", "exception_reason", "updated_at"])
         raise ValidationError(record.exception_reason)
 
@@ -864,7 +869,10 @@ def price_encounter(encounter, actor=None, force=False, contract_override=None):
     if rule is None:
         record.status = EncounterFinancialRecord.Status.EXCEPTION
         record.contract = contract
-        record.exception_reason = "No active pricing rule matched this encounter."
+        record.exception_reason = (
+            f"No active pricing rule matches the assessment date {encounter.encounter_date.isoformat()} "
+            "and recorded service terms. Verify the agreed pricing before retrying."
+        )
         record.save(update_fields=["status", "contract", "exception_reason", "updated_at"])
         raise ValidationError(record.exception_reason)
 
