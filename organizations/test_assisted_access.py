@@ -53,8 +53,11 @@ class AssistedClinicGrantTests(APITestCase):
 
     def test_named_branch_consent_grant_and_immediate_revocation(self):
         accepted = self.encounter("ASSIST-YES", self.branch)
+        accepted.right_corrected_pinhole_va = "6/12"
+        accepted.left_corrected_pinhole_va = "6/24"
+        accepted.save(update_fields=["right_corrected_pinhole_va", "left_corrected_pinhole_va"])
         self.encounter("ASSIST-NO-CONSENT", self.branch, sharing=False)
-        self.encounter("ASSIST-OTHER", self.other_branch)
+        outside = self.encounter("ASSIST-OTHER", self.other_branch)
         self.client.force_authenticate(self.admin)
         data = {"branch": self.branch.pk, "grantee": self.ops.username, "purpose": "Synthetic reporting assistance",
                 "expires_at": (timezone.now() + timedelta(hours=1)).isoformat()}
@@ -70,12 +73,19 @@ class AssistedClinicGrantTests(APITestCase):
         opened = self.client.get(detail_url)
         self.assertEqual(opened.status_code, 200, opened.data)
         self.assertEqual([row["encounter_id"] for row in opened.data["encounters"]], [accepted.encounter_id])
+        assessment_url = f"{detail_url}encounters/{accepted.pk}/"
+        assessment = self.client.get(assessment_url)
+        self.assertEqual(assessment.status_code, 200, assessment.data)
+        self.assertEqual(assessment.data["encounter"]["measurements"]["right"]["corrected"], "6/12")
+        self.assertEqual(assessment.data["encounter"]["measurements"]["left"]["corrected"], "6/24")
+        self.assertEqual(self.client.get(f"{detail_url}encounters/{outside.pk}/").status_code, 404)
         self.assertEqual(self.client.post(detail_url, {}, format="json").status_code, 405)
         ConsentRecord.objects.create(
             consent_id="WITHDRAW-ASSIST", patient=self.patient, encounter=accepted, consent_date=timezone.localdate(),
             consent_type="data_sharing", consent_status="withdrawn",
         )
         self.assertEqual(self.client.get(detail_url).data["encounters"], [])
+        self.assertEqual(self.client.get(assessment_url).status_code, 404)
         AssistedClinicGrant.objects.filter(pk=identifier).update(expires_at=timezone.now() - timedelta(seconds=1))
         self.assertEqual(self.client.get(detail_url).status_code, 404)
         AssistedClinicGrant.objects.filter(pk=identifier).update(expires_at=timezone.now() + timedelta(hours=1))
@@ -84,3 +94,4 @@ class AssistedClinicGrantTests(APITestCase):
         self.client.force_authenticate(self.ops)
         self.assertEqual(self.client.get(detail_url).status_code, 404)
         self.assertEqual(OpsAuditLog.objects.filter(action="assisted_clinic_revoked", actor=self.admin).count(), 1)
+        self.assertEqual(OpsAuditLog.objects.filter(action="assisted_clinic_encounter_viewed", actor=self.ops).count(), 1)
