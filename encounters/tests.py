@@ -1037,6 +1037,50 @@ class OcularDiagnosticWorkflowTests(TestCase):
         assessment.refresh_from_db()
         self.assertEqual(assessment.report_status, "issued")
         self.assertEqual(assessment.current_version.audience_artifacts, artifacts)
+        issued_id = assessment.current_version_id
+        ledger_count = WalletLedgerEntry.objects.count()
+        capture_at = EncounterFinancialRecord.objects.get(encounter=encounter).captured_at
+        opened = self.client.post(correction_url, {
+            "expected_version": issued_id, "open_approved_amendment": True,
+        }, format="json")
+        self.assertEqual(opened.status_code, 200, opened.data)
+        self.assertEqual(opened.data["current_version"], issued_id)
+        revised = self.client.patch(sign_url, {
+            "expected_updated_at": opened.data["updated_at"],
+            "management_plan": "Management after approved amendment",
+        }, format="json")
+        self.assertEqual(revised.status_code, 200, revised.data)
+        sign_payload = {"expected_updated_at": revised.data["updated_at"], "mark_complete": True}
+        self.assertEqual(self.client.patch(sign_url, sign_payload, format="json").status_code, 400)
+        self.assertEqual(self.client.get(url, {"preview": "1"}).status_code, 200)
+        pending = self.client.patch(sign_url, sign_payload, format="json")
+        self.assertEqual(pending.status_code, 200, pending.data)
+        candidate_id = pending.data["amendment_candidate"]
+        self.assertEqual(pending.data["current_version"], issued_id)
+        still_issued = self.client.get(url)
+        self.assertEqual(hashlib.sha256(still_issued.content).hexdigest(), artifacts["clinician"]["sha256"])
+        review_url = f"{ops_url}amendment-release/"
+        review = {"candidate_version": candidate_id, "decision": "issue", "reason": "Reviewed corrected management"}
+        self.assertEqual(self.client.post(review_url, review, format="json").status_code, 403)
+        self.assertEqual(other_session.post(review_url, review, format="json").status_code, 409)
+        reviewed = other_session.get(review_url, {"candidate_version": candidate_id})
+        self.assertEqual(reviewed.status_code, 200, getattr(reviewed, "data", None))
+        EncounterFinancialRecord.objects.filter(encounter=encounter).update(financially_releasable=False)
+        self.assertEqual(other_session.post(review_url, review, format="json").status_code, 409)
+        assessment.refresh_from_db()
+        self.assertEqual(assessment.current_version_id, issued_id)
+        EncounterFinancialRecord.objects.filter(encounter=encounter).update(financially_releasable=True)
+        issued = other_session.post(review_url, review, format="json")
+        self.assertEqual(issued.status_code, 200, issued.data)
+        self.assertEqual(issued.data["issued_version"], candidate_id)
+        assessment.refresh_from_db()
+        self.assertEqual(assessment.current_version.clinical_snapshot["source_version_id"], issued_id)
+        replacement = self.client.get(url)
+        self.assertEqual(hashlib.sha256(replacement.content).hexdigest(), assessment.current_version.audience_artifacts["clinician"]["sha256"])
+        superseded = self.client.get(url, {"superseded_version": issued_id})
+        self.assertEqual(hashlib.sha256(superseded.content).hexdigest(), artifacts["clinician"]["sha256"])
+        self.assertEqual(WalletLedgerEntry.objects.count(), ledger_count)
+        self.assertEqual(EncounterFinancialRecord.objects.get(encounter=encounter).captured_at, capture_at)
 
     def test_ocular_pdf_is_clinic_branded_and_excludes_ai_output(self):
         self.clinic.report_footer_note = "Independent clinical eye report."

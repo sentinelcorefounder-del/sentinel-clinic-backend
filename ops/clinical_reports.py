@@ -9,12 +9,17 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from audit.models import PatientTimelineEvent
+from audit.services import record_patient_event
 from encounters.models import OcularDiagnosticAssessment
 from encounters.serializers import OcularDiagnosticAssessmentSerializer
 from reports.amendments import (
     amendment_decision, can_decide_amendment, has_amendment_review_authority, record_amendment_decision,
 )
 from reports.models import EyeHealthScreeningReport, HistoricalReportDocument, StructuredReport
+from reports.distribution import financial_clean_pdf_ready
+from reports.audience_artifacts import read_pdf_artifact
+from django.core.exceptions import ValidationError
+from django.http import HttpResponse
 from reports.permissions import has_internal_ops_authority
 from reports.serializers import EyeHealthScreeningReportSerializer
 
@@ -124,8 +129,11 @@ class OpsClinicalReportQueueView(APIView):
             "encounter__patient__assigned_clinic",
             "encounter__hospital_referral__source_hospital",
             "current_version",
+            "amendment_candidate",
         )
-        if requested_status != "all":
+        if requested_status == "amendment_review":
+            ocular = ocular.filter(amendment_candidate__isnull=False)
+        elif requested_status != "all":
             ocular_status = "awaiting_ops" if requested_status == "awaiting_ops" else requested_status
             ocular = ocular.filter(report_status=ocular_status)
         if search:
@@ -137,7 +145,9 @@ class OpsClinicalReportQueueView(APIView):
             )
         for assessment in ocular.order_by("-submitted_to_ops_at", "-created_at")[:500]:
             signer = assessment.current_version.clinician_snapshot if assessment.current_version_id else assessment.signer_snapshot
-            rows.append(_row("ocular", assessment.id, assessment.encounter, assessment.report_status, assessment.submitted_to_ops_at, signer))
+            row = _row("ocular", assessment.id, assessment.encounter, assessment.report_status, assessment.submitted_to_ops_at, signer)
+            row["amendment_awaiting_review"] = bool(assessment.amendment_candidate_id)
+            rows.append(row)
 
         if requested_status in {"all", "historical"}:
             historical = HistoricalReportDocument.objects.select_related(
@@ -216,6 +226,7 @@ class OpsOcularReportDetailView(APIView):
             "encounter__patient__assigned_clinic",
             "encounter__hospital_referral__source_hospital",
             "current_version",
+            "amendment_candidate",
         ).filter(encounter_id=encounter_id).first()
         if not assessment:
             return Response({"detail": "Ocular report not found."}, status=404)
@@ -233,6 +244,16 @@ class OpsOcularReportDetailView(APIView):
             "assessment": OcularDiagnosticAssessmentSerializer(assessment, context={"request": request}).data,
             "signed_snapshot": signed_snapshot,
             "signed_clinician": signed_clinician,
+            "amendment_candidate": {
+                "id": assessment.amendment_candidate_id,
+                "snapshot": assessment.amendment_candidate.clinical_snapshot,
+                "clinician": assessment.amendment_candidate.clinician_snapshot,
+                "can_review": bool(
+                    amendment
+                    and can_decide_amendment(request.user, amendment, assessment.current_version.signed_by_id)
+                    and request.user.pk != assessment.amendment_candidate.signed_by_id
+                ),
+            } if assessment.amendment_candidate_id else None,
             "amendment_request": {
                 "id": amendment.pk,
                 "version": amendment.metadata["version"],
@@ -288,3 +309,101 @@ class OpsOcularAmendmentDecisionView(APIView):
         if (event.actor_id, event.metadata["decision"], event.metadata["reason"]) != (request.user.pk, data["decision"], data["reason"]):
             return Response({"detail": "This request already has a recorded decision."}, status=409)
         return Response({"decision_id": event.pk, "decision": event.metadata["decision"]})
+
+
+class OpsOcularAmendmentReleaseView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, encounter_id):
+        if not has_amendment_review_authority(request.user):
+            raise PermissionDenied("Verified clinical reviewer authority is required.")
+        version_id = serializers.IntegerField(min_value=1).run_validation(request.query_params.get("candidate_version"))
+        assessment = get_object_or_404(
+            OcularDiagnosticAssessment.objects.select_related("amendment_request", "amendment_candidate", "current_version"),
+            encounter_id=encounter_id, amendment_candidate_id=version_id,
+        )
+        candidate = assessment.amendment_candidate
+        if (
+            not can_decide_amendment(request.user, assessment.amendment_request, assessment.current_version.signed_by_id)
+            or request.user.pk == candidate.signed_by_id
+        ):
+            raise PermissionDenied("An independent verified clinical reviewer must preview the signed replacement.")
+        try:
+            content = read_pdf_artifact(candidate.audience_artifacts["clinician"])
+        except (ValidationError, KeyError):
+            return Response({"detail": "The signed replacement PDF could not be verified."}, status=409)
+        request.session[f"ocular_amendment_review:{assessment.pk}"] = [request.user.pk, candidate.pk]
+        response = HttpResponse(content, content_type="application/pdf")
+        response["Content-Disposition"] = 'inline; filename="ocular-amendment-clinical-review.pdf"'
+        response["Cache-Control"] = "private, no-store"
+        return response
+
+    @transaction.atomic
+    def post(self, request, encounter_id):
+        if not has_amendment_review_authority(request.user):
+            raise PermissionDenied("Verified clinical reviewer authority is required.")
+        inputs = serializers.Serializer(data=request.data)
+        inputs.fields["candidate_version"] = serializers.IntegerField(min_value=1)
+        inputs.fields["decision"] = serializers.ChoiceField(choices=["issue", "return"])
+        inputs.fields["reason"] = serializers.CharField(max_length=1000)
+        inputs.is_valid(raise_exception=True)
+        data = inputs.validated_data
+        assessment = get_object_or_404(
+            OcularDiagnosticAssessment.objects.select_for_update(of=("self",)).select_related(
+                "encounter", "amendment_request", "amendment_candidate", "current_version",
+            ),
+            encounter_id=encounter_id,
+        )
+        candidate = assessment.amendment_candidate
+        amendment = assessment.amendment_request
+        if (
+            not candidate or not amendment or candidate.pk != data["candidate_version"]
+            or assessment.report_status != "issued"
+            or candidate.clinical_snapshot.get("source_version_id") != assessment.current_version_id
+            or candidate.clinical_snapshot.get("amendment_request_id") != amendment.pk
+        ):
+            return Response({"detail": "The candidate version changed. Reload before review."}, status=409)
+        if (
+            not can_decide_amendment(request.user, amendment, assessment.current_version.signed_by_id)
+            or request.user.pk == candidate.signed_by_id
+        ):
+            raise PermissionDenied("An independent verified clinical reviewer must review the signed replacement.")
+        encounter = assessment.encounter
+        issuing = data["decision"] == "issue"
+        if issuing and request.session.get(f"ocular_amendment_review:{assessment.pk}") != [request.user.pk, candidate.pk]:
+            return Response({"detail": "Open the signed replacement PDF before authorising issuance."}, status=409)
+        if issuing and (not candidate.audience_artifacts or not financial_clean_pdf_ready(encounter)):
+            return Response({"detail": "The replacement requires stored PDFs and existing release clearance."}, status=409)
+        if issuing:
+            try:
+                for audience in ("patient", "clinician"):
+                    read_pdf_artifact(candidate.audience_artifacts[audience])
+            except (ValidationError, KeyError):
+                return Response({"detail": "The replacement PDFs could not be verified."}, status=409)
+
+        record_patient_event(
+            patient=encounter.patient, event_key=f"ocular-amendment-candidate:{candidate.pk}",
+            category="report", event_type="ocular_amendment_candidate_reviewed",
+            title="Ocular amendment issued" if issuing else "Ocular amendment returned",
+            source_type="ocular_report", source_id=assessment.pk, encounter_id=encounter.encounter_id,
+            actor=request.user, organization=amendment.organization, visibility="clinic_ops",
+            metadata={
+                "request_id": amendment.pk, "version_id": candidate.pk, "source_version_id": assessment.current_version_id,
+                "decision": "issued" if issuing else "returned", "reason": data["reason"],
+            },
+        )
+        assessment.amendment_candidate = None
+        fields = ["amendment_candidate", "updated_at"]
+        if issuing:
+            from django.utils import timezone
+
+            assessment.current_version = candidate
+            assessment.amendment_request = None
+            assessment.signed_at = candidate.signed_at
+            assessment.signed_by_id = candidate.signed_by_id
+            assessment.signer_snapshot = candidate.clinician_snapshot
+            assessment.issued_at = timezone.now()
+            assessment.issued_by = request.user
+            fields.extend(["current_version", "amendment_request", "signed_at", "signed_by", "signer_snapshot", "issued_at", "issued_by"])
+        assessment.save(update_fields=fields)
+        return Response({"issued_version": assessment.current_version_id, "decision": data["decision"]})

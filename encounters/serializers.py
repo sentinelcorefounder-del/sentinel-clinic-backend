@@ -133,6 +133,7 @@ class OcularDiagnosticAssessmentSerializer(serializers.ModelSerializer):
             "submitted_to_ops_at", "submitted_to_ops_by",
             "ops_reviewed_at", "ops_reviewed_by", "ops_review_note",
             "issued_at", "issued_by", "current_version",
+            "amendment_request", "amendment_candidate",
             "created_at", "updated_at",
         ]
         read_only_fields = [
@@ -141,6 +142,7 @@ class OcularDiagnosticAssessmentSerializer(serializers.ModelSerializer):
             "signer_snapshot", "submitted_to_ops_at", "submitted_to_ops_by",
             "ops_reviewed_at", "ops_reviewed_by", "ops_review_note",
             "issued_at", "issued_by", "current_version",
+            "amendment_request", "amendment_candidate",
             "created_at", "updated_at",
         ]
 

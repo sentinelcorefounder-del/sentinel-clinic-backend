@@ -7,7 +7,7 @@ from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Case, OuterRef, Prefetch, Q, Subquery, Value, When
 from django.db.models.functions import Coalesce, Concat, Greatest
-from django.http import FileResponse, HttpResponse
+from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
@@ -31,6 +31,7 @@ from organizations.services.branches import (
 from referrals.models import HospitalReferral
 from users.clinical_authority import exact_clinical_authority
 from reports.eye_health import professional_snapshot
+from reports.amendments import amendment_decision
 from reports.findings_library import OCULAR_FINDINGS_VERSION, ocular_findings_lines
 from reports.permissions import has_internal_ops_authority
 from reports.models import (
@@ -1082,9 +1083,12 @@ class OcularDiagnosticAssessmentDetailView(
             branch__organization=clinic
         ).filter(Q(branch=branch) | Q(has_all_branch_access=True)).exists():
             raise PermissionDenied("The clinician does not have access to the encounter branch.")
-        if assessment.report_status in {"awaiting_ops", "ops_approved", "issued"}:
+        amendment_draft = bool(assessment.amendment_request_id and not assessment.amendment_candidate_id)
+        if assessment.report_status in {"awaiting_ops", "ops_approved", "issued"} and not amendment_draft:
             raise PermissionDenied("This ocular report is locked while awaiting review or after issue.")
         expected = self.request.data.get("expected_updated_at")
+        if amendment_draft and expected is None:
+            raise OcularDraftConflict()
         if expected is not None:
             expected = serializers.DateTimeField().run_validation(expected)
             if expected != assessment.updated_at:
@@ -1135,6 +1139,15 @@ class OcularDiagnosticAssessmentDetailView(
             if assessment.report_status == "returned_to_clinic" and assessment.current_version_id:
                 clinical_snapshot["source_version_id"] = assessment.current_version_id
                 clinical_snapshot["correction_reason"] = assessment.ops_review_note
+            if amendment_draft:
+                issued_snapshot = assessment.current_version.clinical_snapshot
+                if all(issued_snapshot.get(key) == value for key, value in clinical_snapshot.items()):
+                    raise ValidationError("Save a clinical correction before signing an amendment.")
+                clinical_snapshot.update({
+                    "source_version_id": assessment.current_version_id,
+                    "amendment_request_id": assessment.amendment_request_id,
+                    "correction_reason": assessment.amendment_request.metadata["reason"],
+                })
             checksum = hashlib.sha256(
                 json.dumps({"clinical": clinical_snapshot, "clinician": clinician}, sort_keys=True, default=str).encode("utf-8")
             ).hexdigest()
@@ -1148,6 +1161,23 @@ class OcularDiagnosticAssessmentDetailView(
                 signed_by=self.request.user,
                 signed_at=now,
             )
+            if amendment_draft:
+                from copy import copy
+                from reports.audience_artifacts import store_pdf_artifacts
+
+                rendering = copy(assessment)
+                rendering.current_version = version
+                rendering.completed_at = now
+                documents = {
+                    audience: build_ocular_report_pdf(rendering, audience=audience, enhanced=True)
+                    for audience in ("patient", "clinician")
+                }
+                path = f"clinical-documents/ocular-reports/encounter-{encounter.pk}/v{version.version_number}"
+                artifacts = store_pdf_artifacts(path, documents)
+                OcularDiagnosticAssessmentVersion.objects.filter(pk=version.pk).update(audience_artifacts=artifacts)
+                assessment.amendment_candidate = version
+                assessment.save(update_fields=["amendment_candidate", "updated_at"])
+                return
             requires_ops = bool(getattr(encounter, "hospital_referral_id", None))
             assessment.completed_at = now
             assessment.completed_by = self.request.user
@@ -1309,14 +1339,30 @@ class OcularDiagnosticAssessmentCorrectionView(OcularDiagnosticAssessmentDetailV
         ).filter(Q(branch=branch) | Q(has_all_branch_access=True)).exists():
             raise PermissionDenied("Clinical authority for the encounter branch is required.")
         inputs = serializers.Serializer(data=request.data)
-        inputs.fields["reason"] = serializers.CharField(max_length=1000)
+        inputs.fields["reason"] = serializers.CharField(max_length=1000, required=False)
         inputs.fields["expected_version"] = serializers.IntegerField(min_value=1)
         inputs.fields["request_amendment"] = serializers.BooleanField(required=False, default=False)
+        inputs.fields["open_approved_amendment"] = serializers.BooleanField(required=False, default=False)
         inputs.is_valid(raise_exception=True)
-        reason = inputs.validated_data["reason"]
+        reason = inputs.validated_data.get("reason")
         version = assessment.current_version
         if not version or version.pk != inputs.validated_data["expected_version"]:
             return Response({"detail": "The report version changed. Reload before correcting."}, status=409)
+        if inputs.validated_data["open_approved_amendment"]:
+            amendment = PatientTimelineEvent.objects.filter(
+                event_key=f"encounter:{encounter.pk}:ocular-amendment-request:v{version.version_number}",
+            ).first()
+            decision = amendment_decision(amendment) if amendment else None
+            if assessment.report_status != "issued" or not decision or decision.metadata["decision"] != "approved":
+                return Response({"detail": "An approved amendment for this issued version is required."}, status=409)
+            if not version.audience_artifacts:
+                return Response({"detail": "The original signed artifacts must be bound before an amendment can open."}, status=409)
+            if not assessment.amendment_request_id:
+                assessment.amendment_request = amendment
+                assessment.save(update_fields=["amendment_request", "updated_at"])
+            return Response(self.get_serializer(assessment).data)
+        if not reason:
+            return Response({"detail": "A correction reason is required."}, status=400)
         requires_formal_review = (
             encounter.hospital_referral_id or not version.audience_artifacts
             or OpsAuditLog.objects.filter(
@@ -1396,6 +1442,10 @@ class OcularDiagnosticAssessmentPDFView(APIView):
                 return Response({"detail": "Superseded reports are available after replacement release clearance."}, status=409)
             version_id = serializers.IntegerField(min_value=1).run_validation(previous_version)
             source = get_object_or_404(assessment.versions, pk=version_id, version_number__lt=version.version_number)
+            if source.clinical_snapshot.get("amendment_request_id") and not PatientTimelineEvent.objects.filter(
+                event_key=f"ocular-amendment-candidate:{source.pk}", metadata__decision="issued",
+            ).exists():
+                raise Http404("Issued historical version not found.")
             try:
                 content = read_pdf_artifact(source.audience_artifacts[audience])
             except (ValidationError, KeyError):
@@ -1408,7 +1458,10 @@ class OcularDiagnosticAssessmentPDFView(APIView):
             response["Content-Disposition"] = f'inline; filename="{encounter.encounter_id}-v{source.version_number}-superseded-{audience}.pdf"'
             response["Cache-Control"] = "private, no-store"
             return response
-        if request.query_params.get("preview") == "1" and assessment.report_status in {"draft", "returned_to_clinic"}:
+        if request.query_params.get("preview") == "1" and (
+            assessment.report_status in {"draft", "returned_to_clinic"}
+            or (assessment.amendment_request_id and not assessment.amendment_candidate_id)
+        ):
             assessment.current_version = None
             assessment.signer_snapshot = {}
             assessment.signed_at = assessment.completed_at = None

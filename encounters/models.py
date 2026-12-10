@@ -514,6 +514,14 @@ class OcularDiagnosticAssessment(models.Model):
         "OcularDiagnosticAssessmentVersion", null=True, blank=True, on_delete=models.PROTECT,
         related_name="current_for_assessments",
     )
+    amendment_request = models.ForeignKey(
+        "audit.PatientTimelineEvent", null=True, blank=True, on_delete=models.PROTECT,
+        related_name="+",
+    )
+    amendment_candidate = models.ForeignKey(
+        "OcularDiagnosticAssessmentVersion", null=True, blank=True, on_delete=models.PROTECT,
+        related_name="+",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
