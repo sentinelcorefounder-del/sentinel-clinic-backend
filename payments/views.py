@@ -82,6 +82,8 @@ def initialize_paystack_payment(request):
 
         requested_reference = str(body.get("reference") or body.get("payment_id") or "").strip()
         reference = requested_reference or f"SENT-{uuid.uuid4().hex.upper()}"
+        if reference.upper().startswith("MANUAL-"):
+            raise ValidationError("This payment reference prefix is reserved.")
         if PaymentTransaction.objects.filter(reference=reference).exists():
             raise ValidationError("This payment reference already exists.")
 
@@ -172,7 +174,7 @@ def paystack_webhook(request):
         return JsonResponse({"success": True, "ignored": True})
 
     try:
-        payment = PaymentTransaction.objects.get(reference=reference)
+        payment = PaymentTransaction.objects.get(reference=reference, provider="paystack")
         verification = verify_transaction(reference)
         post_verified_payment(payment, verification)
         event.processed = True
@@ -186,7 +188,7 @@ def paystack_webhook(request):
         return JsonResponse({"detail": event.processing_error}, status=404)
     except (ValidationError, Exception) as exc:
         try:
-            payment = PaymentTransaction.objects.filter(reference=reference).first()
+            payment = PaymentTransaction.objects.filter(reference=reference, provider="paystack").first()
             if payment:
                 payment.mark_exception(exc)
         finally:
@@ -199,7 +201,7 @@ def payment_status(request, reference):
     if request.method != "GET":
         return JsonResponse({"detail": "Method not allowed"}, status=405)
     try:
-        payment = PaymentTransaction.objects.get(reference=reference)
+        payment = PaymentTransaction.objects.get(reference=reference, provider="paystack")
     except PaymentTransaction.DoesNotExist:
         return JsonResponse({"detail": "Payment not found."}, status=404)
     return JsonResponse({

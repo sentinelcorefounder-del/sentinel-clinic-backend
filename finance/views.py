@@ -51,6 +51,7 @@ from .permissions import (
     IsInternalFinanceAdministrator, IsInternalFinanceApprover,
     IsInternalFinanceOperator, IsInternalFinanceSessionManager, has_internal_finance_role,
 )
+from .manual_receipts import record_verified_patient_receipt
 from .documents import UnreliableDocumentSnapshot, render_bank_transfer_document
 from .services import (
     price_encounter, top_up_wallet, adjust_wallet, reserve_wallet_funds,
@@ -751,7 +752,9 @@ class EncounterFinancialRecordViewSet(viewsets.ReadOnlyModelViewSet):
     ).prefetch_related("allocations", "allocations__beneficiary_organization")
 
     def get_permissions(self):
-        role = IsFinanceViewer if self.action in {"list", "retrieve"} else IsInternalFinanceOperator
+        role = (IsFinanceViewer if self.action in {"list", "retrieve"}
+                else IsInternalFinanceApprover if self.action == "verify_patient_receipt"
+                else IsInternalFinanceOperator)
         return [IsAuthenticated(), role()]
 
     def get_queryset(self):
@@ -763,6 +766,27 @@ class EncounterFinancialRecordViewSet(viewsets.ReadOnlyModelViewSet):
         if status_value:
             queryset = queryset.filter(status=status_value)
         return queryset
+
+    @action(detail=True, methods=["post"], url_path="verify-patient-receipt",
+            permission_classes=[IsAuthenticated, IsInternalFinanceApprover])
+    def verify_patient_receipt(self, request, pk=None):
+        # The existing get_permissions override must explicitly allow approvers.
+        record = self.get_object()
+        try:
+            record = record_verified_patient_receipt(
+                financial_record_id=record.pk,
+                amount=request.data.get("amount"),
+                method=request.data.get("method"),
+                reference=request.data.get("reference"),
+                verified_by=request.user,
+                evidence_description=request.data.get("evidence_description"),
+                currency=request.data.get("currency"),
+                received_date=request.data.get("received_date"),
+            )
+        except (DjangoValidationError, ValueError, TypeError) as exc:
+            message = exc.messages if hasattr(exc, "messages") else [str(exc)]
+            return Response({"detail": message}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(self.get_serializer(record).data)
 
     @action(detail=True, methods=["post"], url_path="sync-lifecycle")
     def sync_lifecycle(self, request, pk=None):

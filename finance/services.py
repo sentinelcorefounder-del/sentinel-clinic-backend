@@ -675,6 +675,7 @@ def reject_finance_action_request(action_request, *, decided_by, reason):
 
 def reconcile_finance_controls():
     """Return discrepancies without mutating financial data."""
+    from payments.models import PaymentTransaction
     from .models import OrganizationWallet, WalletReservation, SettlementBatch
 
     issues = []
@@ -706,6 +707,33 @@ def reconcile_finance_controls():
                 "code": "SETTLEMENT_TOTAL_MISMATCH", "settlement_batch_id": batch.pk,
                 "batch_total": str(batch.total_amount), "item_total": str(item_total),
             })
+    manual_postings = {
+        payment.pk: payment for payment in PaymentTransaction.objects.filter(provider="sentinel_manual")
+    }
+    for audit in FinancialAuditLog.objects.filter(action="verified_patient_receipt").iterator():
+        payment = manual_postings.pop(audit.details.get("payment_transaction_id"), None)
+        if payment is None:
+            issues.append({
+                "code": "DIRECT_RECEIPT_MISSING_POSTING", "financial_record_id": audit.financial_record_id,
+                "audit_id": audit.pk,
+            })
+        elif (
+            payment.financial_record_id != audit.financial_record_id
+            or payment.metadata.get("external_reference") != audit.details.get("reference")
+            or payment.currency != audit.details.get("currency")
+            or payment.status != PaymentTransaction.Status.POSTED
+            or payment.received_amount is None or payment.received_amount != payment.expected_amount
+            or audit.details.get("amount") != str(payment.received_amount)
+        ):
+            issues.append({
+                "code": "DIRECT_RECEIPT_POSTING_MISMATCH", "financial_record_id": audit.financial_record_id,
+                "audit_id": audit.pk, "payment_transaction_id": payment.pk,
+            })
+    for payment in manual_postings.values():
+        issues.append({
+            "code": "DIRECT_RECEIPT_MISSING_AUDIT", "financial_record_id": payment.financial_record_id,
+            "payment_transaction_id": payment.pk,
+        })
     return {"ok": not issues, "issue_count": len(issues), "issues": issues}
 
 

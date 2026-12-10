@@ -745,6 +745,61 @@ class VersionedPricingAndSettlementTests(WalletEngineTests):
             user.groups.add(Group.objects.get_or_create(name=role)[0])
             UserSecurityProfile.objects.update_or_create(user=user, defaults={"is_internal_sentinel_staff": True})
 
+    def test_verified_direct_receipt_posts_once_without_crediting_wallet(self):
+        from finance.manual_receipts import record_verified_patient_receipt
+        from finance.services import reconcile_finance_controls
+        from payments.models import PaymentTransaction
+        from django.urls import reverse
+
+        self.record.payer_type = self.record.PayerType.PATIENT
+        self.record.payer_organization = None
+        self.record.collector_type = self.record.CollectorType.SENTINEL
+        self.record.collecting_organization = None
+        self.record.save(update_fields=[
+            "payer_type", "payer_organization", "collector_type", "collecting_organization",
+        ])
+        receipt = {
+            "financial_record_id": self.record.pk,
+            "amount": "15000.00",
+            "method": self.record.PaymentMethod.BANK_TRANSFER,
+            "reference": "Bank-12345",
+            "currency": self.record.currency,
+            "received_date": timezone.localdate().isoformat(),
+            "evidence_description": "Matched synthetic bank statement entry",
+        }
+        with self.assertRaises(ValidationError):
+            record_verified_patient_receipt(**receipt, verified_by=self.operator)
+        with self.assertRaises(ValidationError):
+            record_verified_patient_receipt(**{**receipt, "currency": "USD"}, verified_by=self.approver)
+
+        client = APIClient()
+        url = f"/api/finance/financial-records/{self.record.pk}/verify-patient-receipt/"
+        payload = {key: value for key, value in receipt.items() if key != "financial_record_id"}
+        client.force_authenticate(self.operator)
+        self.assertEqual(client.post(url, payload, format="json").status_code, 403)
+        client.force_authenticate(self.approver)
+        response = client.post(url, payload, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        replay = record_verified_patient_receipt(**receipt, verified_by=self.approver)
+        self.assertEqual(self.record.pk, replay.pk)
+        self.assertEqual(replay.status, replay.Status.CAPTURED)
+        self.assertEqual(replay.outstanding_amount, Decimal("0.00"))
+        self.assertTrue(replay.financially_releasable)
+        payment = PaymentTransaction.objects.get(provider="sentinel_manual", financial_record=self.record)
+        self.assertEqual(payment.metadata["external_reference"], "BANK-12345")
+        self.assertEqual(payment.received_amount, Decimal("15000.00"))
+        self.assertEqual(payment.status, PaymentTransaction.Status.POSTED)
+        self.assertEqual(payment.metadata["verified_by_id"], self.approver.pk)
+        status_url = reverse("payment_status", kwargs={"reference": payment.reference})
+        self.assertEqual(APIClient().get(status_url).status_code, 404)
+        self.assertFalse(WalletLedgerEntry.objects.exists())
+        with self.assertRaises(ValidationError):
+            record_verified_patient_receipt(**{**receipt, "amount": "14000.00"}, verified_by=self.approver)
+        self.assertEqual(PaymentTransaction.objects.count(), 1)
+        self.assertTrue(reconcile_finance_controls()["ok"])
+        PaymentTransaction.objects.filter(pk=payment.pk).update(received_amount=Decimal("14999.00"))
+        self.assertEqual(reconcile_finance_controls()["issues"][0]["code"], "DIRECT_RECEIPT_POSTING_MISMATCH")
+
     def test_revision_with_unbalanced_allocations_preserves_previous_pricing(self):
         administrator = get_user_model().objects.create_user(username="pricing-administrator")
         administrator.groups.add(Group.objects.get_or_create(name="finance_admin")[0])
