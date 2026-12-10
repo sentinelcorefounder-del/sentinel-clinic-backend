@@ -806,6 +806,7 @@ class ReleaseControlTestCase(TestCase):
             self.assertEqual(exceptions.status_code, 200, exceptions.data)
             queued = exceptions.data["secure_delivery"][0]
             self.assertEqual(queued["id"], link_id)
+            self.assertTrue(queued["email_failed"])
             self.assertNotIn("recipient", queued)
             with self.captureOnCommitCallbacks(execute=True):
                 retry = self.client.patch(url, {"id": link_id}, format="json")
