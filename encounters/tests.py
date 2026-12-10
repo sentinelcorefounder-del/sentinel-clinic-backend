@@ -1065,6 +1065,30 @@ class OcularDiagnosticWorkflowTests(TestCase):
         self.assertEqual(other_session.post(review_url, review, format="json").status_code, 409)
         reviewed = other_session.get(review_url, {"candidate_version": candidate_id})
         self.assertEqual(reviewed.status_code, 200, getattr(reviewed, "data", None))
+        returned_id = candidate_id
+        returned = other_session.post(review_url, {
+            **review, "decision": "return", "reason": "Clarify the corrected management plan",
+        }, format="json")
+        self.assertEqual(returned.status_code, 200, returned.data)
+        self.assertEqual(returned.data["issued_version"], issued_id)
+        self.assertEqual(other_session.post(review_url, review, format="json").status_code, 409)
+        draft = self.client.get(sign_url)
+        self.assertIsNone(draft.data["amendment_candidate"])
+        revised = self.client.patch(sign_url, {
+            "expected_updated_at": draft.data["updated_at"],
+            "management_plan": "Clarified management after independent review",
+        }, format="json")
+        self.assertEqual(revised.status_code, 200, revised.data)
+        self.assertEqual(self.client.get(url, {"preview": "1"}).status_code, 200)
+        signed_again = self.client.patch(sign_url, {
+            "expected_updated_at": revised.data["updated_at"], "mark_complete": True,
+        }, format="json")
+        self.assertEqual(signed_again.status_code, 200, signed_again.data)
+        candidate_id = signed_again.data["amendment_candidate"]
+        self.assertNotEqual(candidate_id, returned_id)
+        review["candidate_version"] = candidate_id
+        self.assertEqual(other_session.post(review_url, review, format="json").status_code, 409)
+        self.assertEqual(other_session.get(review_url, {"candidate_version": candidate_id}).status_code, 200)
         EncounterFinancialRecord.objects.filter(encounter=encounter).update(financially_releasable=False)
         self.assertEqual(other_session.post(review_url, review, format="json").status_code, 409)
         assessment.refresh_from_db()
@@ -1079,6 +1103,7 @@ class OcularDiagnosticWorkflowTests(TestCase):
         self.assertEqual(hashlib.sha256(replacement.content).hexdigest(), assessment.current_version.audience_artifacts["clinician"]["sha256"])
         superseded = self.client.get(url, {"superseded_version": issued_id})
         self.assertEqual(hashlib.sha256(superseded.content).hexdigest(), artifacts["clinician"]["sha256"])
+        self.assertEqual(self.client.get(url, {"superseded_version": returned_id}).status_code, 404)
         self.assertEqual(WalletLedgerEntry.objects.count(), ledger_count)
         self.assertEqual(EncounterFinancialRecord.objects.get(encounter=encounter).captured_at, capture_at)
 
