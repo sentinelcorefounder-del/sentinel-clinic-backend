@@ -40,6 +40,17 @@ def request_formal_amendment(*, report_kind, report_id, encounter, version, acto
     )
 
 
+def patient_version_distributed(encounter, pathway, version_id):
+    from .models import PatientReportAccess
+
+    return PatientReportAccess.objects.filter(
+        encounter=encounter, submitted_at__isnull=False, **{f"versions__{pathway}": version_id},
+    ).exists() or PatientTimelineEvent.objects.filter(
+        patient_id=encounter.patient_id, source_type="encounter", source_id=str(encounter.pk),
+        event_type="patient_report_delivery_confirmed", **{f"metadata__versions__{pathway}": version_id},
+    ).exists()
+
+
 def targeted_requires_amendment(report):
     from ops.models import OpsAuditLog
 
@@ -47,6 +58,7 @@ def targeted_requires_amendment(report):
         report.hospital_released_version_id == report.finalized_version_id
         or report.review_status == report.ReviewStatus.LEGACY
         or not report.finalized_version.audience_artifacts
+        or patient_version_distributed(report.encounter, "targeted", report.finalized_version_id)
         or OpsAuditLog.objects.filter(
             Q(entity_type="targeted_report", entity_id=str(report.pk))
             | Q(entity_type="combined_report_bundle", entity_id=str(report.encounter_id)),
@@ -63,6 +75,7 @@ def structured_requires_amendment(report):
         return True
     return bool(
         issued.legacy_pdf_unbound or report.hospital_released_at or report.patient_delivered_at
+        or patient_version_distributed(report.encounter, "diabetic", issued.pk)
         or OpsAuditLog.objects.filter(action="clean_report_accessed").filter(
             Q(entity_type="diabetic_report", entity_id=str(report.pk), metadata__report_version_id=issued.pk)
             | Q(entity_type="combined_report_bundle", entity_id=str(report.encounter_id), metadata__diabetic_version_id=issued.pk)

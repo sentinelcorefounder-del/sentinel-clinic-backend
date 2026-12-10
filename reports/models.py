@@ -261,6 +261,26 @@ class StructuredReport(models.Model):
             print("StructuredReport dataset sync failed:", exc)
 
 
+class PatientReportAccess(models.Model):
+    """Revocable patient access to an exact set of issued artifacts."""
+
+    encounter = models.ForeignKey(ScreeningEncounter, on_delete=models.PROTECT, related_name="patient_report_access")
+    patient = models.ForeignKey(Patient, on_delete=models.PROTECT)
+    clinic = models.ForeignKey("organizations.Organization", on_delete=models.PROTECT)
+    issued_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    pathway = models.CharField(max_length=12)
+    versions = models.JSONField()
+    recipient = models.EmailField()
+    code_hash = models.CharField(max_length=255)
+    expires_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    opened_at = models.DateTimeField(null=True, blank=True)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    failed_attempts = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    correction_of = models.OneToOneField("self", null=True, blank=True, on_delete=models.PROTECT)
+
+
 class PatientReportDelivery(models.Model):
     STATUS_CHOICES = [
         ("pending", "Pending"),

@@ -707,6 +707,74 @@ class ReleaseControlTestCase(TestCase):
         report.refresh_from_db()
         self.assertFalse(report.patient_delivery_required)
 
+    def test_secure_patient_access_verifies_code_rechecks_consent_and_reissues_after_correction(self):
+        from django.core import mail, signing
+        from django.test import override_settings
+        from django.utils import timezone
+        from reports.models import PatientReportAccess
+        from reports.secure_patient_access import TOKEN_SALT, send_correction_access
+
+        self.patient.email = "patient@example.test"
+        self.patient.save(update_fields=["email"])
+        report = self.create_report()
+        self.assertEqual(self.submit(report).status_code, 200)
+        self.assertEqual(self.issue(report).status_code, 200)
+        self.assertEqual(self.release(report).status_code, 200)
+        report.refresh_from_db()
+        issued = report.issued_version_id
+        url = f"/api/reports/encounter/{report.encounter_id}/patient-access/"
+        redeem_url = "/api/reports/patient-access/redeem/"
+        data = {"pathway": "diabetic", "versions": {"diabetic": issued}, "recipient": self.patient.email,
+                "recipient_confirmed": True, "consent_confirmed": True}
+        anonymous = APIClient()
+        self.client.force_authenticate(self.hospital_user)
+        self.assertEqual(self.client.post(url, data, format="json").status_code, 403)
+        self.client.force_authenticate(self.clinic_user)
+        with override_settings(FRONTEND_URL="https://test.example.test"):
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.client.post(url, data, format="json")
+            self.assertEqual(response.status_code, 201, response.data)
+            self.assertEqual(len(mail.outbox), 1)
+            code = response.data["access_code"]
+            self.assertNotIn(code, mail.outbox[0].body)
+            self.assertNotIn(report.report_id, mail.outbox[0].body)
+            report.refresh_from_db()
+            self.assertIsNone(report.patient_delivered_at)
+            access = PatientReportAccess.objects.get(pk=response.data["id"])
+            token = signing.Signer(salt=TOKEN_SALT).sign(str(access.pk))
+            self.assertIn(f"/patient-report/#{token}", mail.outbox[0].body)
+            self.assertEqual(anonymous.post(redeem_url, {"token": token, "code": "wrong"}, format="json").status_code, 404)
+            self.patient.consent_status = "pending"
+            self.patient.save(update_fields=["consent_status"])
+            self.assertEqual(anonymous.post(redeem_url, {"token": token, "code": code}, format="json").status_code, 404)
+            self.patient.consent_status = "completed"
+            self.patient.save(update_fields=["consent_status"])
+            content = anonymous.post(redeem_url, {"token": token, "code": code}, format="json")
+            self.assertEqual(content.status_code, 200)
+            self.assertTrue(content.content.startswith(b"%PDF"))
+            report.refresh_from_db()
+            self.assertIsNotNone(report.patient_delivered_at)
+
+            source = report.issued_version
+            replacement = report.versions.create(
+                version_number=source.version_number + 1, clinical_snapshot=source.clinical_snapshot,
+                checksum_sha256=source.checksum_sha256, audience_artifacts=source.audience_artifacts,
+                purpose="returned_correction", source_version=source,
+            )
+            StructuredReport.objects.filter(pk=report.pk).update(issued_version=replacement)
+            with self.captureOnCommitCallbacks(execute=True):
+                send_correction_access(report.encounter_id, "diabetic", issued, replacement.pk, self.ops_user.pk)
+            corrected = PatientReportAccess.objects.get(correction_of=access)
+            self.assertEqual(corrected.versions, {"diabetic": replacement.pk})
+            self.assertEqual(len(mail.outbox), 2)
+            self.assertEqual(anonymous.post(redeem_url, {"token": token, "code": code}, format="json").status_code, 404)
+            corrected_token = signing.Signer(salt=TOKEN_SALT).sign(str(corrected.pk))
+            self.assertEqual(anonymous.post(redeem_url, {"token": corrected_token, "code": code}, format="json").status_code, 200)
+            self.assertEqual(self.client.delete(f"{url}?id={corrected.pk}").status_code, 204)
+            self.assertEqual(anonymous.post(redeem_url, {"token": corrected_token, "code": code}, format="json").status_code, 404)
+            PatientReportAccess.objects.filter(pk=corrected.pk).update(revoked_at=None, expires_at=timezone.now())
+            self.assertEqual(anonymous.post(redeem_url, {"token": corrected_token, "code": code}, format="json").status_code, 404)
+
     def test_legacy_ops_routes_delegate_to_canonical_transitions(self):
         report = self.create_report()
         self.submit(report)

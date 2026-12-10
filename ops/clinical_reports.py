@@ -473,11 +473,15 @@ class OpsAmendmentReleaseView(APIView):
         assessment.save(update_fields=list(dict.fromkeys(fields)))
         if issuing:
             from reports.patient_redistribution import track_patient_correction
+            from reports.secure_patient_access import send_correction_access
 
             track_patient_correction(
                 encounter=encounter, pathway=self.report_kind, previous_version=issued_version.pk,
                 replacement_version=candidate.pk, actor=request.user, clinic=amendment.organization,
             )
+            transaction.on_commit(lambda: send_correction_access(
+                encounter.pk, self.report_kind, issued_version.pk, candidate.pk, request.user.pk,
+            ), robust=True)
         return Response({"issued_version": candidate.pk if issuing else issued_version.pk, "decision": data["decision"]})
 
 

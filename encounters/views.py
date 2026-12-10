@@ -32,7 +32,8 @@ from referrals.models import HospitalReferral
 from users.clinical_authority import exact_clinical_authority
 from reports.eye_health import professional_snapshot
 from reports.amendments import (
-    amendment_decision, amendment_requests, amendment_withdrawal, request_formal_amendment, withdraw_amendment,
+    amendment_decision, amendment_requests, amendment_withdrawal, patient_version_distributed,
+    request_formal_amendment, withdraw_amendment,
 )
 from reports.findings_library import OCULAR_FINDINGS_VERSION, ocular_findings_lines
 from reports.permissions import has_internal_ops_authority
@@ -1404,6 +1405,7 @@ class OcularDiagnosticAssessmentCorrectionView(OcularDiagnosticAssessmentDetailV
             return Response({"detail": "A correction reason is required."}, status=400)
         requires_formal_review = (
             encounter.hospital_referral_id or not version.audience_artifacts
+            or patient_version_distributed(encounter, "ocular", version.pk)
             or OpsAuditLog.objects.filter(
                 action="clean_report_accessed", entity_type="ocular_report",
                 entity_id=str(assessment.pk), metadata__report_version_id=version.pk,

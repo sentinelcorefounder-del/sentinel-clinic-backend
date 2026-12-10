@@ -58,6 +58,77 @@ def track_patient_correction(*, encounter, pathway, previous_version, replacemen
             )
 
 
+def patient_report_artifacts(encounter, pathway, expected_versions):
+    if not financial_clean_pdf_ready(encounter):
+        raise AmendmentConflict("The report requires existing financial release clearance.")
+    versions = {}
+    diabetic = None
+    if pathway in {"diabetic", "combined"}:
+        diabetic = StructuredReport.objects.select_for_update(of=("self",)).select_related("issued_version").filter(
+            encounter=encounter, report_status="issued", issued_version__isnull=False,
+        ).first()
+        if diabetic:
+            versions["diabetic"] = diabetic.issued_version
+    if pathway in {"targeted", "combined"}:
+        targeted = EyeHealthScreeningReport.objects.select_for_update(of=("self",)).select_related("finalized_version").filter(
+            encounter=encounter, status=EyeHealthScreeningReport.Status.FINALIZED, issued_at__isnull=False,
+        ).first()
+        if targeted and targeted.finalized_version_id:
+            versions["targeted"] = targeted.finalized_version
+    if pathway == "ocular":
+        ocular = OcularDiagnosticAssessment.objects.select_for_update(of=("self",)).select_related("current_version").filter(
+            encounter=encounter, report_status="issued",
+        ).first()
+        if ocular and ocular.current_version_id:
+            versions["ocular"] = ocular.current_version
+
+    required = {"diabetic", "targeted"} if pathway == "combined" else {pathway}
+    if pathway == "combined" and encounter.service_package != ScreeningEncounter.ServicePackage.COMBINED:
+        raise AmendmentConflict("This encounter does not have a combined report bundle.")
+    exact_versions = {kind: version.pk for kind, version in versions.items()}
+    if versions.keys() != required or exact_versions != expected_versions:
+        raise AmendmentConflict("The issued version changed or a required component is unavailable.")
+    try:
+        artifacts = [read_pdf_artifact(version.audience_artifacts["patient"]) for version in versions.values()]
+    except (KeyError, ValidationError):
+        raise AmendmentConflict("The current patient-facing artifacts could not be verified.")
+    return diabetic, artifacts
+
+
+def record_patient_receipt(encounter, pathway, exact_versions, channel, actor, clinic, diabetic):
+    identifiers = ":".join(f"{kind}-{pk}" for kind, pk in sorted(exact_versions.items()))
+    event = record_patient_event(
+        patient=encounter.patient, event_key=f"patient-report-delivery:{encounter.pk}:{pathway}:{identifiers}",
+        category="report", event_type="patient_report_delivery_confirmed",
+        title="Patient report delivery confirmed", source_type="encounter", source_id=encounter.pk,
+        encounter_id=encounter.encounter_id, actor=actor, organization=clinic, visibility="clinic_ops",
+        metadata={
+            "pathway": pathway, "versions": exact_versions, "recipient_patient_id": encounter.patient_id,
+            "channel": channel, "consent_confirmed": True,
+        },
+    )
+    if event.metadata["channel"] != channel:
+        return event
+    for component, version_id in exact_versions.items():
+        pending = PatientTimelineEvent.objects.filter(
+            patient=encounter.patient, event_type="patient_report_correction_pending",
+            event_key=f"patient-correction:{encounter.pk}:{pathway}:{component}:{version_id}",
+        ).first()
+        if pending:
+            record_patient_event(
+                patient=encounter.patient, event_key=f"patient-correction-redistributed:{pending.pk}",
+                category="report", event_type="patient_report_correction_redistributed",
+                title="Corrected report receipt confirmed", source_type="encounter", source_id=encounter.pk,
+                encounter_id=encounter.encounter_id, actor=actor, organization=clinic,
+                visibility="clinic_ops", metadata={"pending_event_id": pending.pk, "delivery_id": event.pk},
+            )
+    if diabetic and (diabetic.patient_delivery_required or diabetic.patient_delivered_at != event.occurred_at):
+        diabetic.patient_delivery_required = False
+        diabetic.patient_delivered_at = event.occurred_at
+        diabetic.save(update_fields=["patient_delivery_required", "patient_delivered_at", "updated_at"])
+    return event
+
+
 class PatientRedistributionView(APIView):
     """Record an identified patient's confirmed receipt through an approved channel."""
 
@@ -99,70 +170,11 @@ class PatientRedistributionView(APIView):
         _, clinic, _ = require_eye_health_authority(request.user, encounter)
         if not data["recipient_confirmed"] or not data["consent_confirmed"] or encounter.patient.consent_status != "completed":
             raise PermissionDenied("Patient identity and delivery consent must both be confirmed.")
-        if not financial_clean_pdf_ready(encounter):
-            raise AmendmentConflict("The report requires existing financial release clearance.")
         pathway = data["pathway"]
-        versions = {}
-        diabetic = None
-        if pathway in {"diabetic", "combined"}:
-            diabetic = StructuredReport.objects.select_for_update(of=("self",)).select_related("issued_version").filter(
-                encounter=encounter, report_status="issued", issued_version__isnull=False,
-            ).first()
-            if diabetic:
-                versions["diabetic"] = diabetic.issued_version
-        if pathway in {"targeted", "combined"}:
-            targeted = EyeHealthScreeningReport.objects.select_for_update(of=("self",)).select_related("finalized_version").filter(
-                encounter=encounter, status=EyeHealthScreeningReport.Status.FINALIZED, issued_at__isnull=False,
-            ).first()
-            if targeted and targeted.finalized_version_id:
-                versions["targeted"] = targeted.finalized_version
-        if pathway == "ocular":
-            ocular = OcularDiagnosticAssessment.objects.select_for_update(of=("self",)).select_related("current_version").filter(
-                encounter=encounter, report_status="issued",
-            ).first()
-            if ocular and ocular.current_version_id:
-                versions["ocular"] = ocular.current_version
-
-        required = {"diabetic", "targeted"} if pathway == "combined" else {pathway}
-        if pathway == "combined" and encounter.service_package != ScreeningEncounter.ServicePackage.COMBINED:
-            raise AmendmentConflict("This encounter does not have a combined report bundle.")
-        exact_versions = {kind: version.pk for kind, version in versions.items()}
-        if versions.keys() != required or exact_versions != data["versions"]:
-            raise AmendmentConflict("The issued version changed or a required component is unavailable.")
-        try:
-            for version in versions.values():
-                read_pdf_artifact(version.audience_artifacts["patient"])
-        except (KeyError, ValidationError):
-            raise AmendmentConflict("The current patient-facing artifacts could not be verified.")
-
-        identifiers = ":".join(f"{kind}-{pk}" for kind, pk in exact_versions.items())
-        event = record_patient_event(
-            patient=encounter.patient, event_key=f"patient-report-delivery:{encounter.pk}:{pathway}:{identifiers}",
-            category="report", event_type="patient_report_delivery_confirmed",
-            title="Patient report delivery confirmed", source_type="encounter", source_id=encounter.pk,
-            encounter_id=encounter.encounter_id, actor=request.user, organization=clinic, visibility="clinic_ops",
-            metadata={
-                "pathway": pathway, "versions": exact_versions, "recipient_patient_id": encounter.patient_id,
-                "channel": data["channel"], "consent_confirmed": True,
-            },
+        diabetic, _ = patient_report_artifacts(encounter, pathway, data["versions"])
+        event = record_patient_receipt(
+            encounter, pathway, data["versions"], data["channel"], request.user, clinic, diabetic,
         )
         if event.metadata["channel"] != data["channel"]:
             raise AmendmentConflict("Delivery is already recorded for these issued versions.")
-        for component, version_id in exact_versions.items():
-            pending = PatientTimelineEvent.objects.filter(
-                patient=encounter.patient, event_type="patient_report_correction_pending",
-                event_key=f"patient-correction:{encounter.pk}:{pathway}:{component}:{version_id}",
-            ).first()
-            if pending:
-                record_patient_event(
-                    patient=encounter.patient, event_key=f"patient-correction-redistributed:{pending.pk}",
-                    category="report", event_type="patient_report_correction_redistributed",
-                    title="Corrected report receipt confirmed", source_type="encounter", source_id=encounter.pk,
-                    encounter_id=encounter.encounter_id, actor=request.user, organization=clinic,
-                    visibility="clinic_ops", metadata={"pending_event_id": pending.pk, "delivery_id": event.pk},
-                )
-        if diabetic and (diabetic.patient_delivery_required or diabetic.patient_delivered_at != event.occurred_at):
-            diabetic.patient_delivery_required = False
-            diabetic.patient_delivered_at = event.occurred_at
-            diabetic.save(update_fields=["patient_delivery_required", "patient_delivered_at", "updated_at"])
-        return Response({"delivery_id": event.pk, "versions": exact_versions})
+        return Response({"delivery_id": event.pk, "versions": data["versions"]})
