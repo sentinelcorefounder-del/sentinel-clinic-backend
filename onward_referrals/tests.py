@@ -520,9 +520,16 @@ class OnwardReferralTests(TestCase):
         self.client.force_authenticate(self.hospital_user)
         self.assertEqual(self.client.get(queue_url).status_code, 403)
         self.assertEqual(self.client.post(url, {"stage": "attended"}, format="json").status_code, 409)
-        for stage in ("acknowledged", "booked", "attended"):
-            response = self.client.post(url, {"stage": stage}, format="json")
-            self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(self.client.post(url, {"stage": "acknowledged", "appointment_date": "2026-09-01"}, format="json").status_code, 400)
+        self.assertEqual(self.client.post(url, {"stage": "acknowledged"}, format="json").status_code, 201)
+        booking = {"stage": "booked", "appointment_date": "2026-09-01"}
+        booked = self.client.post(url, booking, format="json")
+        self.assertEqual(booked.status_code, 201, booked.data)
+        self.assertEqual(booked.data[-1]["appointment_date"], "2026-09-01")
+        self.assertEqual(self.client.post(url, booking, format="json").status_code, 200)
+        self.assertEqual(self.client.post(url, {**booking, "appointment_date": "2026-09-02"}, format="json").status_code, 409)
+        self.assertEqual(observer.get(queue_url).data["urgent_onward"][0]["appointment_date"], "2026-09-01")
+        self.assertEqual(self.client.post(url, {"stage": "attended"}, format="json").status_code, 201)
         self.assertEqual(self.client.post(url, {"stage": "attended"}, format="json").status_code, 200)
         self.assertEqual(observer.get(queue_url).data["urgent_onward"][0]["follow_up"], "attended")
         data = {"stage": "outcome_recorded", "note": "Synthetic outcome"}

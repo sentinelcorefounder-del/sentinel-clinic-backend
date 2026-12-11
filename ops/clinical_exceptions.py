@@ -21,6 +21,7 @@ def urgent_onward_work():
     ).annotate(
         is_closed=Exists(steps.filter(metadata__stage="closed")),
         follow_up=Subquery(steps.order_by("-pk").values("metadata__stage")[:1]),
+        appointment_date=Subquery(steps.filter(metadata__stage="booked").order_by("-pk").values("metadata__appointment_date")[:1]),
     ).filter(is_closed=False)
 
 
@@ -70,7 +71,7 @@ class OpsClinicalExceptionsView(APIView):
             delivery = delivery.filter(encounter | Q(clinic__name__icontains=search))
         referral_page = Paginator(urgent.values(
             "referral_uuid", "referral_reference", "encounter__encounter_id", "originating_clinic__name",
-            "encounter__encounter_date", "current_version__urgency", "lifecycle", "follow_up",
+            "encounter__encounter_date", "current_version__urgency", "lifecycle", "follow_up", "appointment_date",
         ), 25).get_page(data["referral_page"])
         delivery_page = Paginator(delivery.values(
             "id", "encounter__encounter_id", "clinic__name", "pathway", "created_at", "expires_at",

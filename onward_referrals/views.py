@@ -344,6 +344,7 @@ class FollowUpView(ReferralView):
     def _history(records, *, include_notes):
         return [{
             "stage": event.metadata["stage"], "recorded_at": event.created_at,
+            **({"appointment_date": event.metadata["appointment_date"]} if event.metadata.get("appointment_date") else {}),
             **({"note": event.safe_note} if include_notes else {}),
         } for event in records]
 
@@ -369,12 +370,18 @@ class FollowUpView(ReferralView):
         data = serializers.Serializer(data=request.data)
         data.fields["stage"] = serializers.ChoiceField(choices=self.stages)
         data.fields["note"] = serializers.CharField(max_length=255, required=False, default="", allow_blank=True)
+        data.fields["appointment_date"] = serializers.DateField(required=False)
         data.is_valid(raise_exception=True)
         stage, note = data.validated_data["stage"], data.validated_data["note"]
+        appointment = data.validated_data.get("appointment_date")
+        if appointment and stage != "booked":
+            raise ValidationError({"appointment_date": "Record the appointment date when booking the referral."})
+        appointment_date = appointment.isoformat() if appointment else None
         latest = records.last()
         if version.pk != referral.current_version_id or version.status != OnwardReferralVersion.Status.FINALIZED:
             return Response({"detail": "Use the current finalized referral version."}, status=409)
-        if latest and latest.metadata["stage"] == stage and latest.actor_id == request.user.pk and latest.safe_note == note:
+        if (latest and latest.metadata["stage"] == stage and latest.actor_id == request.user.pk
+                and latest.safe_note == note and latest.metadata.get("appointment_date") == appointment_date):
             return Response(self._history(records, include_notes=from_clinic))
         expected = self.stages.index(latest.metadata["stage"]) + 1 if latest else 0
         if expected >= len(self.stages) or self.stages[expected] != stage:
@@ -383,9 +390,12 @@ class FollowUpView(ReferralView):
             require_current_author(request.user, referral, assisted=request.assisted_referral_grant)
             if not note:
                 raise ValidationError({"note": "Record the clinical outcome or closure reason."})
+        metadata = {"stage": stage, "organization_id": getattr(organization, "pk", None)}
+        if appointment_date:
+            metadata["appointment_date"] = appointment_date
         OnwardReferralEvent.objects.create(
             referral=referral, version=version, actor=request.user, event_type="follow_up",
-            safe_note=note, metadata={"stage": stage, "organization_id": getattr(organization, "pk", None)},
+            safe_note=note, metadata=metadata,
         )
         return Response(self._history(records, include_notes=from_clinic), status=201)
 
