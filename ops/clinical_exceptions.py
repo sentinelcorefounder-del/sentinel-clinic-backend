@@ -1,5 +1,6 @@
 from django.core.paginator import Paginator
 from django.db.models import CharField, Exists, OuterRef, Q, Subquery, Value
+from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast, Concat
 from django.utils import timezone
 from rest_framework import serializers
@@ -21,7 +22,11 @@ def urgent_onward_work():
     ).annotate(
         is_closed=Exists(steps.filter(metadata__stage="closed")),
         follow_up=Subquery(steps.order_by("-pk").values("metadata__stage")[:1]),
-        appointment_date=Subquery(steps.filter(metadata__stage="booked").order_by("-pk").values("metadata__appointment_date")[:1]),
+        appointment_date=Subquery(
+            steps.filter(metadata__stage="booked").annotate(
+                booked_date=KeyTextTransform("appointment_date", "metadata"),
+            ).order_by("-pk").values("booked_date")[:1],
+        ),
     ).filter(is_closed=False)
 
 
@@ -40,6 +45,7 @@ class OpsClinicalExceptionsView(APIView):
         filters = serializers.Serializer(data=request.query_params)
         filters.fields["from_date"] = serializers.DateField(required=False)
         filters.fields["to_date"] = serializers.DateField(required=False)
+        filters.fields["appointment_before"] = serializers.DateField(required=False)
         filters.fields["search"] = serializers.CharField(max_length=120, required=False, allow_blank=True)
         filters.fields["referral_page"] = serializers.IntegerField(min_value=1, default=1)
         filters.fields["delivery_page"] = serializers.IntegerField(min_value=1, default=1)
@@ -65,6 +71,8 @@ class OpsClinicalExceptionsView(APIView):
         if data.get("to_date"):
             urgent = urgent.filter(encounter__encounter_date__lte=data["to_date"])
             delivery = delivery.filter(encounter__encounter_date__lte=data["to_date"])
+        if appointment_before := data.get("appointment_before"):
+            urgent = urgent.filter(follow_up="booked", appointment_date__lt=appointment_before.isoformat())
         if search := data.get("search"):
             encounter = Q(encounter__encounter_id__icontains=search)
             urgent = urgent.filter(encounter | Q(referral_reference__icontains=search) | Q(originating_clinic__name__icontains=search))

@@ -529,7 +529,11 @@ class OnwardReferralTests(TestCase):
         self.assertEqual(self.client.post(url, booking, format="json").status_code, 200)
         self.assertEqual(self.client.post(url, {**booking, "appointment_date": "2026-09-02"}, format="json").status_code, 409)
         self.assertEqual(observer.get(queue_url).data["urgent_onward"][0]["appointment_date"], "2026-09-01")
+        before = {"appointment_before": "2026-09-02"}
+        self.assertEqual(observer.get(queue_url, before).data["referral_pagination"]["count"], 1)
+        self.assertEqual(observer.get(queue_url, {"appointment_before": "2026-09-01"}).data["urgent_onward"], [])
         self.assertEqual(self.client.post(url, {"stage": "attended"}, format="json").status_code, 201)
+        self.assertEqual(observer.get(queue_url, before).data["urgent_onward"], [])
         self.assertEqual(self.client.post(url, {"stage": "attended"}, format="json").status_code, 200)
         self.assertEqual(observer.get(queue_url).data["urgent_onward"][0]["follow_up"], "attended")
         data = {"stage": "outcome_recorded", "note": "Synthetic outcome"}
