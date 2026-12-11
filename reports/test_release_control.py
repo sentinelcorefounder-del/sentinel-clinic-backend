@@ -808,6 +808,14 @@ class ReleaseControlTestCase(TestCase):
             self.assertEqual(queued["id"], link_id)
             self.assertTrue(queued["email_failed"])
             self.assertNotIn("recipient", queued)
+            same_date = self.encounter.encounter_date.isoformat()
+            filtered = observer.get("/api/ops/clinical-exceptions/", {
+                "from_date": same_date, "to_date": same_date, "search": self.encounter.encounter_id,
+            })
+            self.assertEqual(filtered.data["delivery_pagination"], {"page": 1, "pages": 1, "count": 1})
+            self.assertEqual(filtered.data["secure_delivery"][0]["id"], link_id)
+            unrelated = observer.get("/api/ops/clinical-exceptions/", {"search": "unrelated-reference"})
+            self.assertEqual(unrelated.data["delivery_pagination"]["count"], 0)
             with self.captureOnCommitCallbacks(execute=True):
                 retry = self.client.patch(url, {"id": link_id}, format="json")
             self.assertEqual(retry.status_code, 202, retry.data)
