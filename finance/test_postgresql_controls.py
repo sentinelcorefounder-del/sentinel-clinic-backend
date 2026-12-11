@@ -128,6 +128,44 @@ class PostgreSQLFinanceLocks(TransactionTestCase):
         self.assertEqual(item.status, "captured")
         self.assertEqual(WalletLedgerEntry.objects.filter(entry_type="service_capture").count(), 1)
 
+    def test_http_wallet_capture_is_blocked_by_read_only_rollback_role(self):
+        from uuid import uuid4
+
+        from django.db import transaction
+        from django.urls import reverse
+        from psycopg import sql
+        from rest_framework.test import APIClient
+
+        self.fund()
+        sponsorship = self.draft()
+        submit_encounter_sponsorship(sponsorship, actor=self.operator)
+        sponsorship = decide_encounter_sponsorship(sponsorship, actor=self.approver, approve=True)
+        reservation = sponsorship.reservation
+        url = reverse("finance-wallet-reservation-capture", args=[reservation.pk])
+        client = APIClient(raise_request_exception=False)
+        client.force_authenticate(self.operator)
+        payload = {"idempotency_key": "rollback-http-capture"}
+        role = sql.Identifier(f"sentinel_http_freeze_{uuid4().hex}")
+
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(role))
+                cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(role))
+                cursor.execute(sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {}").format(role))
+                cursor.execute(sql.SQL("SET LOCAL ROLE {}").format(role))
+            blocked = client.post(url, payload, format="json")
+            self.assertEqual(blocked.status_code, 500)
+            self.assertEqual(blocked.exc_info[1].__cause__.sqlstate, "42501")
+            transaction.set_rollback(True)
+
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.captured_amount, 0)
+        self.assertFalse(WalletLedgerEntry.objects.filter(idempotency_key=payload["idempotency_key"]).exists())
+        response = client.post(url, payload, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(client.post(url, payload, format="json").status_code, 200)
+        self.assertEqual(WalletLedgerEntry.objects.filter(idempotency_key=payload["idempotency_key"]).count(), 1)
+
     def test_concurrent_reversal_execution_posts_once(self):
         from .treasury_reversals import submit_reversal, approve_reversal, execute_reversal
         item = self.reversal(self.transfer())
