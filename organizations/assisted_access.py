@@ -29,6 +29,7 @@ def _serialize(grant):
         "revoked_at": grant.revoked_at, "scope": "read",
         "can_draft_reports": grant.can_draft_reports, "can_sign_reports": grant.can_sign_reports,
         "can_deliver_reports": grant.can_deliver_reports,
+        "can_refer_patients": grant.can_refer_patients,
     }
 
 
@@ -50,7 +51,8 @@ def audit_assisted_access(grant, actor, action, *, encounter_id=None, **details)
                                           "grantee_id": grant.grantee_id, "encounter_id": encounter_id,
                                           "can_draft_reports": grant.can_draft_reports,
                                           "can_sign_reports": grant.can_sign_reports,
-                                          "can_deliver_reports": grant.can_deliver_reports, **details},
+                                          "can_deliver_reports": grant.can_deliver_reports,
+                                          "can_refer_patients": grant.can_refer_patients, **details},
     )
 
 
@@ -73,6 +75,7 @@ class ClinicAssistanceGrantView(APIView):
         inputs.fields["can_draft_reports"] = serializers.BooleanField(default=False)
         inputs.fields["can_sign_reports"] = serializers.BooleanField(default=False)
         inputs.fields["can_deliver_reports"] = serializers.BooleanField(default=False)
+        inputs.fields["can_refer_patients"] = serializers.BooleanField(default=False)
         inputs.is_valid(raise_exception=True)
         data = inputs.validated_data
         branch = get_object_or_404(branches.select_for_update(of=("self",)), pk=data["branch"])
@@ -85,8 +88,10 @@ class ClinicAssistanceGrantView(APIView):
             raise ValidationError({"grantee": "Reporting requires a clinician with clinical author authority."})
         if data["can_deliver_reports"] and not exact_clinical_authority(user):
             raise ValidationError({"grantee": "Report delivery requires clinical authority."})
-        if data["can_sign_reports"] and not getattr(getattr(user, "clinical_professional_profile", None), "is_verified", False):
-            raise ValidationError({"grantee": "Signing requires a verified professional profile."})
+        if data["can_refer_patients"] and not exact_clinical_authority(user):
+            raise ValidationError({"grantee": "Onward referrals require clinical authority."})
+        if (data["can_sign_reports"] or data["can_refer_patients"]) and not getattr(getattr(user, "clinical_professional_profile", None), "is_verified", False):
+            raise ValidationError({"grantee": "Signing and onward referrals require a verified professional profile."})
         if data["expires_at"] <= timezone.now():
             raise ValidationError({"expires_at": "Select a future expiry."})
         if AssistedClinicGrant.objects.filter(
@@ -97,6 +102,7 @@ class ClinicAssistanceGrantView(APIView):
             branch=branch, grantee=user, granted_by=request.user, purpose=data["purpose"], expires_at=data["expires_at"],
             can_draft_reports=data["can_draft_reports"], can_sign_reports=data["can_sign_reports"],
             can_deliver_reports=data["can_deliver_reports"],
+            can_refer_patients=data["can_refer_patients"],
         )
         audit_assisted_access(grant, request.user, "granted")
         return Response(_serialize(grant), status=201)
@@ -150,6 +156,10 @@ def require_assisted_reporting(user, grant_id, encounter_id, *, action):
         "patient__assigned_clinic", "patient__assigned_branch", "service_branch",
     ), pk=encounter_id)
     authority = exact_clinical_authority(user)
+    if action == "refer":
+        if not (grant.can_refer_patients and authority and getattr(getattr(user, "clinical_professional_profile", None), "is_verified", False)):
+            raise PermissionDenied("An explicit referral grant and verified clinical authority are required.")
+        return grant, encounter, authority
     if action == "deliver":
         if not (grant.can_deliver_reports and authority):
             raise PermissionDenied("An explicit delivery grant and clinical authority are required.")

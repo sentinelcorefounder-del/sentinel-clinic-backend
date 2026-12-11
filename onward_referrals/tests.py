@@ -45,6 +45,68 @@ from uploads.storage import get_private_clinical_storage
     PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"],
 )
 class OnwardReferralTests(TestCase):
+    def test_assisted_referral_keeps_real_clinician_and_revokes_access(self):
+        from datetime import timedelta
+        from consents.models import ConsentRecord
+        from ops.models import OpsAuditLog
+        from organizations.models import AssistedClinicGrant
+        from users.models import ClinicalProfessionalProfile, UserSecurityProfile
+
+        clinician = self.user("orf-assisted", "optometrist")
+        clinician.groups.add(Group.objects.get_or_create(name="sentinel_ops")[0])
+        UserSecurityProfile.objects.create(user=clinician, is_internal_sentinel_staff=True)
+        ClinicalProfessionalProfile.objects.create(
+            user=clinician, display_name="Verified Synthetic Clinician", professional_role="Optometrist",
+            registration_number="ASSISTED-ORF-1", is_verified=True,
+        )
+        grant = AssistedClinicGrant.objects.create(
+            branch=self.branch, grantee=clinician, granted_by=self.admin,
+            purpose="Synthetic referral assistance", expires_at=timezone.now() + timedelta(hours=1),
+        )
+        ConsentRecord.objects.create(
+            consent_id="ORF-ASSISTED", patient=self.patient, encounter=self.encounter,
+            consent_type="data_sharing", consent_status="granted", consent_date=timezone.localdate(),
+        )
+        root = f"/api/onward-referrals/assisted/{grant.pk}/encounters/{self.encounter.pk}/"
+        self.client.force_authenticate(clinician)
+        self.assertEqual(self.client.get(f"{root}eligibility/").status_code, 403)
+        grant.can_refer_patients = True
+        grant.save(update_fields=["can_refer_patients"])
+        accepted = self.client.post(f"{root}responsibility/", {"reason": "Clinical referral takeover", "clinician_name": "Forged"}, format="json")
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        self.assertEqual(accepted.data["clinician_name"], "Verified Synthetic Clinician")
+        self.assertEqual(accepted.data["registration_number"], "ASSISTED-ORF-1")
+        created = self.client.post(root, {
+            "route": "registered_hospital", "recipient_organization": self.receiving_hospital.pk,
+            "clinical_sources": ["ocular"], "urgency": "urgent",
+            "referral_reason": "Professional onward assessment required",
+            "requested_specialist_action": "Please assess and manage",
+        }, format="json")
+        self.assertEqual(created.status_code, 201, created.data)
+        uuid = created.data["referral_uuid"]
+        self.assertTrue(created.data["capabilities"]["can_author"])
+        self.assertEqual(self.client.get(f"/api/onward-referrals/{uuid}/").status_code, 403)
+        edited = self.client.patch(f"{root}{uuid}/", {"pertinent_findings": "Synthetic findings"}, format="json")
+        self.assertEqual(edited.status_code, 200, edited.data)
+        self.assertEqual(self.client.get(f"{root}{uuid}/preview/").status_code, 200)
+        signed = self.client.post(f"{root}{uuid}/finalize/", {}, format="json")
+        self.assertEqual(signed.status_code, 200, signed.data)
+        document = signed.data["current_version"]["document_path"]
+        self.assertTrue(document.startswith(root))
+        download = self.client.get(document)
+        self.assertEqual(download.status_code, 200)
+        self.assertTrue(b"".join(download.streaming_content).startswith(b"%PDF"))
+        author = OnwardReferral.objects.get(referral_uuid=uuid).current_version.author_snapshot
+        self.assertEqual(author["assisted_grant_id"], grant.pk)
+        self.assertEqual(author["user_id"], clinician.pk)
+        self.assertEqual(self.client.post(f"{root}{uuid}/availability/", {}, format="json").status_code, 200)
+        self.assertTrue(OpsAuditLog.objects.filter(action="assisted_clinic_referral", actor=clinician, entity_id=str(grant.pk)).exists())
+        grant.revoked_at = timezone.now()
+        grant.save(update_fields=["revoked_at"])
+        self.assertEqual(self.client.get(document).status_code, 404)
+        self.client.force_authenticate(self.receiving_user)
+        self.assertEqual(self.client.get(f"/api/onward-referrals/{uuid}/").status_code, 200)
+
     def setUp(self):
         self.private_root = tempfile.TemporaryDirectory()
         self.addCleanup(self.private_root.cleanup)

@@ -79,12 +79,17 @@ def eligibility(encounter):
 
 
 @transaction.atomic
-def accept_responsibility(*, user, encounter, clinician_name, professional_role, registration_number, reason=""):
+def accept_responsibility(*, user, encounter, clinician_name, professional_role, registration_number, reason="", assisted=None):
     clinic = encounter.patient.assigned_clinic
     branch = encounter.service_branch or encounter.patient.assigned_branch
     if not clinic or not branch:
         raise ValidationError("The encounter requires a performing clinic and branch.")
-    authority = require_clinical_author(user, clinic, branch)
+    authority = require_clinical_author(user, clinic, branch, assisted=assisted)
+    if assisted is not None:
+        profile = user.clinical_professional_profile
+        clinician_name = profile.display_name
+        professional_role = profile.professional_role
+        registration_number = profile.registration_number
     credentials = normalized_professional_credentials(
         clinician_name=clinician_name,
         professional_role=professional_role,
@@ -174,7 +179,7 @@ def _recipient(*, encounter, route, recipient_organization_id):
 
 
 @transaction.atomic
-def create_referral(*, user, encounter, clinical_sources, route, recipient_organization_id=None, recipient_department="", data=None):
+def create_referral(*, user, encounter, clinical_sources, route, recipient_organization_id=None, recipient_department="", data=None, assisted=None):
     data = data or {}
     state = eligibility(encounter)
     if not state["encounter_completed"]:
@@ -182,7 +187,7 @@ def create_referral(*, user, encounter, clinical_sources, route, recipient_organ
     if not state["responsible_optometrist"]:
         raise ValidationError("A responsible clinical professional must explicitly accept responsibility first.")
     branch = encounter.service_branch or encounter.patient.assigned_branch
-    require_clinical_author(user, encounter.patient.assigned_clinic, branch)
+    require_clinical_author(user, encounter.patient.assigned_clinic, branch, assisted=assisted)
     if state["responsible_optometrist"].optometrist_id != user.id:
         raise PermissionDenied("Only the responsible clinical professional may create the clinical draft.")
     sources, ocular, retinal = _validate_sources(encounter, clinical_sources)
@@ -255,7 +260,7 @@ def _referral_visual_acuity(encounter, eye, label):
     return f"{label}: Not recorded"
 
 
-def _snapshots(referral, version, responsibility):
+def _snapshots(referral, version, responsibility, *, assisted=None):
     patient = referral.patient
     master = patient.master_patient
     inbound = referral.original_hospital_referral
@@ -289,6 +294,18 @@ def _snapshots(referral, version, responsibility):
         "clinic": referral.originating_clinic.name,
         "branch": referral.branch.name,
     }
+    if assisted is not None:
+        profile = responsibility.optometrist.clinical_professional_profile
+        credentials = normalized_professional_credentials(
+            clinician_name=profile.display_name, professional_role=profile.professional_role,
+            registration_number=profile.registration_number,
+        )
+        if not profile.is_verified or not credentials:
+            raise PermissionDenied("A current verified professional profile is required for this referral.")
+        name, role, registration = credentials
+        version.author_snapshot.update(
+            name=name, role=role, registration_number=registration, assisted_grant_id=assisted.pk,
+        )
     version.patient_snapshot = {
         "name": f"{patient.first_name} {patient.last_name}".strip(),
         "date_of_birth": str(patient.date_of_birth), "sex": patient.sex,
@@ -313,8 +330,8 @@ def _snapshots(referral, version, responsibility):
     }
 
 
-def render_draft_preview(*, user, referral):
-    require_current_author(user, referral)
+def render_draft_preview(*, user, referral, assisted=None):
+    require_current_author(user, referral, assisted=assisted)
     version = referral.current_version
     if not version or version.status != OnwardReferralVersion.Status.DRAFT:
         raise ValidationError("Only draft versions use preview.")
@@ -323,23 +340,23 @@ def render_draft_preview(*, user, referral):
     )
     if version.responsible_optometrist_id != responsibility.optometrist_id:
         raise ValidationError("The draft author is stale after a responsibility takeover.")
-    _snapshots(referral, version, responsibility)
+    _snapshots(referral, version, responsibility, assisted=assisted)
     return render_onward_referral(version, draft=True)
 
 
 @transaction.atomic
-def finalize_referral(*, user, referral):
+def finalize_referral(*, user, referral, assisted=None):
     referral = OnwardReferral.objects.select_for_update(of=("self",)).select_related(
         "current_version", "encounter", "patient", "patient__master_patient",
         "originating_clinic", "branch", "original_hospital_referral",
         "retinal_report", "ocular_assessment",
     ).get(pk=referral.pk)
     version = OnwardReferralVersion.objects.select_for_update(of=("self",)).select_related("recipient_organization").get(pk=referral.current_version_id)
+    require_current_author(user, referral, assisted=assisted)
     if version.status == "finalized":
         return version
     if version.status != "draft":
         raise ValidationError("Only a draft version can be finalized.")
-    require_current_author(user, referral)
     responsibility = EncounterResponsibleOptometrist.objects.select_for_update().get(encounter=referral.encounter)
     if version.responsible_optometrist_id != responsibility.optometrist_id:
         raise ValidationError("The draft author is stale after a responsibility takeover.")
@@ -356,7 +373,7 @@ def finalize_referral(*, user, referral):
             raise ValidationError("Confirm the immediate emergency escalation action before finalization.")
         version.emergency_escalation_by = user
         version.emergency_escalation_at = version.emergency_escalation_at or timezone.now()
-    _snapshots(referral, version, responsibility)
+    _snapshots(referral, version, responsibility, assisted=assisted)
     version.finalized_by = user
     version.finalized_at = timezone.now()
     version.pdf_generated_at = version.finalized_at
@@ -426,9 +443,9 @@ def source_is_stale(version):
 
 
 @transaction.atomic
-def supersede_referral(*, user, referral, reason):
+def supersede_referral(*, user, referral, reason, assisted=None):
     referral = OnwardReferral.objects.select_for_update(of=("self",)).select_related("current_version", "encounter").get(pk=referral.pk)
-    require_current_author(user, referral)
+    require_current_author(user, referral, assisted=assisted)
     previous = referral.current_version
     reason = (reason or "").strip()
     if not previous or previous.status != "finalized" or not reason:
@@ -459,9 +476,9 @@ def supersede_referral(*, user, referral, reason):
 
 
 @transaction.atomic
-def make_available(*, user, referral, idempotency_key):
+def make_available(*, user, referral, idempotency_key, assisted=None):
     referral = OnwardReferral.objects.select_for_update(of=("self",)).select_related("current_version", "encounter").get(pk=referral.pk)
-    if not can_distribute(user, referral):
+    if not can_distribute(user, referral, assisted=assisted):
         raise PermissionDenied("Exact onward-referral distribution authority is required.")
     version = referral.current_version
     if not version or version.status != "finalized" or not version.recipient_organization_id:

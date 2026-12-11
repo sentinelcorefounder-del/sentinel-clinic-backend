@@ -352,6 +352,7 @@ class AssistedClinicGrant(models.Model):
     can_draft_reports = models.BooleanField(default=False)
     can_sign_reports = models.BooleanField(default=False)
     can_deliver_reports = models.BooleanField(default=False, db_default=False)
+    can_refer_patients = models.BooleanField(default=False, db_default=False)
     expires_at = models.DateTimeField()
     created_at = models.DateTimeField(auto_now_add=True)
     revoked_at = models.DateTimeField(null=True, blank=True)

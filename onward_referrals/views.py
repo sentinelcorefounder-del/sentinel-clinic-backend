@@ -51,10 +51,49 @@ def _serialized(request, value, *, many=False):
     return OnwardReferralSerializer(value, many=many, context={"request": request}).data
 
 
-class ResponsibilityView(APIView):
+class ReferralView(APIView):
+    def dispatch(self, request, *args, **kwargs):
+        self.assisted_ids = kwargs.pop("grant_id", None), kwargs.pop("assisted_encounter_id", None)
+        if self.assisted_ids[0] is None:
+            return super().dispatch(request, *args, **kwargs)
+        with transaction.atomic():
+            response = super().dispatch(request, *args, **kwargs)
+            if response.status_code >= 400:
+                transaction.set_rollback(True)
+            else:
+                response["Cache-Control"] = "private, no-store"
+            return response
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        grant_id, encounter_id = self.assisted_ids
+        request.assisted_referral_grant = None
+        if grant_id is None:
+            return
+        from organizations.assisted_access import audit_assisted_access, require_assisted_reporting
+
+        grant, encounter, _ = require_assisted_reporting(request.user, grant_id, encounter_id, action="refer")
+        if "referral_uuid" in kwargs:
+            get_object_or_404(
+                OnwardReferral, referral_uuid=kwargs["referral_uuid"], encounter=encounter,
+                originating_clinic_id=grant.branch.organization_id, branch_id=grant.branch_id,
+            )
+        request.assisted_referral_grant = grant
+        request.assisted_referral_encounter = encounter
+        audit_assisted_access(
+            grant, request.user, "referral", encounter_id=encounter.pk,
+            operation=type(self).__name__, method=request.method,
+            referral_uuid=str(kwargs.get("referral_uuid") or ""),
+        )
+
+
+class ResponsibilityView(ReferralView):
     permission_classes = [IsAuthenticated]
 
-    def get(self, request, encounter_id):
+    def get(self, request, encounter_id=None):
+        if request.assisted_referral_grant:
+            value = getattr(request.assisted_referral_encounter, "onward_responsibility", None)
+            return Response(ResponsibilitySerializer(value).data if value else None)
         encounter = get_object_or_404(
             ScreeningEncounter.objects.select_related(
                 "patient", "patient__assigned_clinic", "patient__assigned_branch",
@@ -67,8 +106,8 @@ class ResponsibilityView(APIView):
         value = getattr(encounter, "onward_responsibility", None)
         return Response(ResponsibilitySerializer(value).data if value else None)
 
-    def post(self, request, encounter_id):
-        encounter = get_object_or_404(
+    def post(self, request, encounter_id=None):
+        encounter = getattr(request, "assisted_referral_encounter", None) or get_object_or_404(
             ScreeningEncounter.objects.select_related(
                 "patient", "patient__assigned_clinic", "patient__assigned_branch", "service_branch"
             ), pk=encounter_id,
@@ -79,25 +118,27 @@ class ResponsibilityView(APIView):
             professional_role=request.data.get("professional_role"),
             registration_number=request.data.get("registration_number"),
             reason=request.data.get("reason", ""),
+            assisted=request.assisted_referral_grant,
         )
         return Response(ResponsibilitySerializer(value).data)
 
 
-class EligibilityView(APIView):
+class EligibilityView(ReferralView):
     permission_classes = [IsAuthenticated]
 
-    def get(self, request, encounter_id):
-        encounter = get_object_or_404(
+    def get(self, request, encounter_id=None):
+        encounter = getattr(request, "assisted_referral_encounter", None) or get_object_or_404(
             ScreeningEncounter.objects.select_related("patient", "patient__assigned_clinic", "service_branch"),
             pk=encounter_id,
         )
-        if not clinic_can_view_encounter(request.user, encounter):
+        if not request.assisted_referral_grant and not clinic_can_view_encounter(request.user, encounter):
             raise PermissionDenied("Clinic access is required.")
         result = eligibility(encounter)
         branch = encounter.service_branch or encounter.patient.assigned_branch
         capabilities = clinical_capabilities(
             request.user, clinic=encounter.patient.assigned_clinic, branch=branch,
             responsibility=result["responsible_optometrist"],
+            assisted=request.assisted_referral_grant,
         )
         return Response({
             "eligible": result["eligible"],
@@ -108,30 +149,33 @@ class EligibilityView(APIView):
         })
 
 
-class RegisteredHospitalListView(APIView):
+class RegisteredHospitalListView(ReferralView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
         org = get_user_organization(request.user)
-        if request.user.is_superuser or not org or org.organization_type != "clinic" or not (role_names(request.user) & {"optometrist", "reviewer", "clinic_admin"}):
+        if not request.assisted_referral_grant and (request.user.is_superuser or not org or org.organization_type != "clinic" or not (role_names(request.user) & {"optometrist", "reviewer", "clinic_admin"})):
             raise PermissionDenied("Clinic authority is required.")
         return Response(list(Organization.objects.filter(
             organization_type="hospital", is_active=True
         ).order_by("name").values("id", "name", "clinic_id")))
 
 
-class OnwardReferralListCreateView(APIView):
+class OnwardReferralListCreateView(ReferralView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
         org = get_user_organization(request.user)
-        if not org or request.user.is_superuser:
+        grant = request.assisted_referral_grant
+        if not grant and (not org or request.user.is_superuser):
             raise PermissionDenied("Organization-scoped access is required.")
         queryset = OnwardReferral.objects.select_related(
             "patient", "encounter", "originating_clinic", "branch", "current_version",
             "current_version__recipient_organization", "original_hospital_referral",
         ).prefetch_related("versions", "events", "events__actor")
-        if org.organization_type == "clinic" and role_names(request.user) & {"optometrist", "reviewer", "clinic_admin"}:
+        if grant:
+            queryset = queryset.filter(encounter=request.assisted_referral_encounter, originating_clinic_id=grant.branch.organization_id, branch_id=grant.branch_id)
+        elif org.organization_type == "clinic" and role_names(request.user) & {"optometrist", "reviewer", "clinic_admin"}:
             queryset = queryset.filter(originating_clinic=org)
             branch_ids = accessible_branch_ids(request.user, org)
             if branch_ids is not None:
@@ -143,7 +187,11 @@ class OnwardReferralListCreateView(APIView):
         return Response(_serialized(request, queryset, many=True))
 
     def post(self, request):
-        encounter = get_object_or_404(
+        if request.assisted_referral_grant and request.data.get("encounter") not in (
+            None, request.assisted_referral_encounter.pk, str(request.assisted_referral_encounter.pk),
+        ):
+            raise ValidationError("The referral must use the assessment in the assisted workspace.")
+        encounter = getattr(request, "assisted_referral_encounter", None) or get_object_or_404(
             ScreeningEncounter.objects.select_related(
                 "patient", "patient__assigned_clinic", "service_branch", "hospital_referral",
                 "hospital_referral__source_hospital",
@@ -156,18 +204,19 @@ class OnwardReferralListCreateView(APIView):
             recipient_organization_id=request.data.get("recipient_organization"),
             recipient_department=request.data.get("recipient_department", ""),
             data=request.data,
+            assisted=request.assisted_referral_grant,
         )
         return Response(_serialized(request, _referral(referral.referral_uuid)), status=status.HTTP_201_CREATED)
 
 
-class OnwardReferralDetailView(APIView):
+class OnwardReferralDetailView(ReferralView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, referral_uuid):
         referral = _referral(referral_uuid)
-        if not _can_view(request.user, referral):
+        if not request.assisted_referral_grant and not _can_view(request.user, referral):
             raise PermissionDenied("You cannot access this onward referral.")
-        organization = get_user_organization(request.user)
+        organization = referral.originating_clinic if request.assisted_referral_grant else get_user_organization(request.user)
         viewed_version = referral.current_version
         if organization.organization_type == "hospital":
             viewed_version = referral.versions.filter(
@@ -188,10 +237,10 @@ class OnwardReferralDetailView(APIView):
             raise ValidationError("Only a draft version can be edited.")
         author = False
         try:
-            require_current_author(request.user, referral)
+            require_current_author(request.user, referral, assisted=request.assisted_referral_grant)
             author = True
         except PermissionDenied:
-            if not is_clinic_admin(request.user, referral.originating_clinic, referral.branch):
+            if request.assisted_referral_grant or not is_clinic_admin(request.user, referral.originating_clinic, referral.branch):
                 raise
         clinical_fields = {
             "urgency", "referral_reason", "requested_specialist_action",
@@ -240,28 +289,28 @@ class OnwardReferralDetailView(APIView):
         return Response(_serialized(request, _referral(referral_uuid)))
 
 
-class FinalizeView(APIView):
+class FinalizeView(ReferralView):
     permission_classes = [IsAuthenticated]
     def post(self, request, referral_uuid):
         referral = _referral(referral_uuid)
-        finalize_referral(user=request.user, referral=referral)
+        finalize_referral(user=request.user, referral=referral, assisted=request.assisted_referral_grant)
         return Response(_serialized(request, _referral(referral_uuid)))
 
 
-class SupersedeView(APIView):
+class SupersedeView(ReferralView):
     permission_classes = [IsAuthenticated]
     def post(self, request, referral_uuid):
         referral = _referral(referral_uuid)
-        supersede_referral(user=request.user, referral=referral, reason=request.data.get("reason"))
+        supersede_referral(user=request.user, referral=referral, reason=request.data.get("reason"), assisted=request.assisted_referral_grant)
         return Response(_serialized(request, _referral(referral_uuid)))
 
 
-class VoidView(APIView):
+class VoidView(ReferralView):
     permission_classes = [IsAuthenticated]
     @transaction.atomic
     def post(self, request, referral_uuid):
         referral = OnwardReferral.objects.select_for_update(of=("self",)).select_related("current_version", "encounter").get(referral_uuid=referral_uuid)
-        require_current_author(request.user, referral)
+        require_current_author(request.user, referral, assisted=request.assisted_referral_grant)
         version = referral.current_version
         reason = (request.data.get("reason") or "").strip()
         if not reason:
@@ -274,20 +323,20 @@ class VoidView(APIView):
         return Response(_serialized(request, _referral(referral_uuid)))
 
 
-class AvailabilityView(APIView):
+class AvailabilityView(ReferralView):
     permission_classes = [IsAuthenticated]
     def post(self, request, referral_uuid):
         referral = _referral(referral_uuid)
-        value = make_available(user=request.user, referral=referral, idempotency_key=request.headers.get("Idempotency-Key") or request.data.get("idempotency_key"))
+        value = make_available(user=request.user, referral=referral, idempotency_key=request.headers.get("Idempotency-Key") or request.data.get("idempotency_key"), assisted=request.assisted_referral_grant)
         return Response({"state": value.state, "granted_at": value.granted_at})
 
 
-class FollowUpView(APIView):
+class FollowUpView(ReferralView):
     permission_classes = [IsAuthenticated]
     stages = ("acknowledged", "booked", "attended", "outcome_recorded", "closed")
 
     def _records(self, request, referral, version):
-        if not _can_view(request.user, referral, version):
+        if not request.assisted_referral_grant and not _can_view(request.user, referral, version):
             raise PermissionDenied("You cannot access this referral version.")
         return version.events.filter(event_type="follow_up").order_by("created_at", "pk")
 
@@ -302,7 +351,7 @@ class FollowUpView(APIView):
         referral = _referral(referral_uuid)
         version = get_object_or_404(referral.versions, version_number=version_number)
         return Response(self._history(
-            self._records(request, referral, version), include_notes=clinic_can_view(request.user, referral),
+            self._records(request, referral, version), include_notes=bool(request.assisted_referral_grant or clinic_can_view(request.user, referral)),
         ))
 
     @transaction.atomic
@@ -310,10 +359,10 @@ class FollowUpView(APIView):
         referral = get_object_or_404(OnwardReferral.objects.select_for_update(), referral_uuid=referral_uuid)
         version = get_object_or_404(referral.versions, version_number=version_number)
         records = self._records(request, referral, version)
-        organization = get_user_organization(request.user)
-        from_clinic = not hospital_can_view(request.user, version)
+        organization = referral.originating_clinic if request.assisted_referral_grant else get_user_organization(request.user)
+        from_clinic = bool(request.assisted_referral_grant) or not hospital_can_view(request.user, version)
         if from_clinic:
-            require_current_author(request.user, referral)
+            require_current_author(request.user, referral, assisted=request.assisted_referral_grant)
         elif not version.availabilities.filter(recipient_organization=organization, state="active").exists():
             raise PermissionDenied("Only the active recipient may update follow-up.")
 
@@ -331,7 +380,7 @@ class FollowUpView(APIView):
         if expected >= len(self.stages) or self.stages[expected] != stage:
             return Response({"detail": "The referral follow-up stage has changed or is out of order."}, status=409)
         if stage in {"outcome_recorded", "closed"}:
-            require_current_author(request.user, referral)
+            require_current_author(request.user, referral, assisted=request.assisted_referral_grant)
             if not note:
                 raise ValidationError({"note": "Record the clinical outcome or closure reason."})
         OnwardReferralEvent.objects.create(
@@ -341,14 +390,14 @@ class FollowUpView(APIView):
         return Response(self._history(records, include_notes=from_clinic), status=201)
 
 
-class PreviewView(APIView):
+class PreviewView(ReferralView):
     permission_classes = [IsAuthenticated]
     def get(self, request, referral_uuid):
         referral = _referral(referral_uuid)
-        if not clinic_can_view(request.user, referral):
+        if not request.assisted_referral_grant and not clinic_can_view(request.user, referral):
             raise PermissionDenied("Clinic access is required for draft preview.")
         response = HttpResponse(
-            render_draft_preview(user=request.user, referral=referral),
+            render_draft_preview(user=request.user, referral=referral, assisted=request.assisted_referral_grant),
             content_type="application/pdf",
         )
         response["Cache-Control"] = "private, no-store, max-age=0"; response["Pragma"] = "no-cache"; response["X-Content-Type-Options"] = "nosniff"
@@ -356,17 +405,17 @@ class PreviewView(APIView):
         return response
 
 
-class DocumentView(APIView):
+class DocumentView(ReferralView):
     permission_classes = [IsAuthenticated]
     def get(self, request, referral_uuid, version_number):
         referral = _referral(referral_uuid)
         version = get_object_or_404(referral.versions.select_related("recipient_organization"), version_number=version_number)
         if version.status not in {"finalized", "superseded"} or not version.pdf_object_key:
             raise ValidationError("This finalized document is unavailable.")
-        if not (clinic_can_view(request.user, referral) or hospital_can_view(request.user, version)):
+        if not (request.assisted_referral_grant or clinic_can_view(request.user, referral) or hospital_can_view(request.user, version)):
             raise PermissionDenied("You cannot access this document.")
         file_obj = get_private_clinical_storage().open(version.pdf_object_key, "rb")
-        org = get_user_organization(request.user)
+        org = referral.originating_clinic if request.assisted_referral_grant else get_user_organization(request.user)
         OnwardReferralAccessEvent.objects.create(version=version, actor=request.user, organization=org, action="download")
         response = FileResponse(file_obj, content_type="application/pdf")
         response["Cache-Control"] = "private, no-store, max-age=0"; response["Pragma"] = "no-cache"; response["X-Content-Type-Options"] = "nosniff"

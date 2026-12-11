@@ -50,7 +50,10 @@ class OnwardReferralVersionSerializer(serializers.ModelSerializer):
     def get_document_path(self, obj):
         if obj.status not in {"finalized", "superseded"}:
             return ""
-        return f"/api/onward-referrals/{obj.referral.referral_uuid}/versions/{obj.version_number}/document/"
+        request = self.context.get("request")
+        grant = getattr(request, "assisted_referral_grant", None)
+        scope = f"assisted/{grant.pk}/encounters/{obj.referral.encounter_id}/" if grant else ""
+        return f"/api/onward-referrals/{scope}{obj.referral.referral_uuid}/versions/{obj.version_number}/document/"
 
 
 class AvailabilitySerializer(serializers.ModelSerializer):
@@ -115,12 +118,13 @@ class OnwardReferralSerializer(serializers.ModelSerializer):
                 "can_administer_recipient": False, "can_distribute": False,
             }
         responsibility = getattr(obj.encounter, "onward_responsibility", None)
+        assisted = getattr(request, "assisted_referral_grant", None)
         values = clinical_capabilities(
             request.user, clinic=obj.originating_clinic, branch=obj.branch,
-            responsibility=responsibility,
+            responsibility=responsibility, assisted=assisted,
         )
         try:
-            values["can_distribute"] = can_distribute(request.user, obj)
+            values["can_distribute"] = can_distribute(request.user, obj, assisted=assisted)
         except PermissionDenied:
             values["can_distribute"] = False
         return values
@@ -129,7 +133,7 @@ class OnwardReferralSerializer(serializers.ModelSerializer):
         data = super().to_representation(instance)
         request = self.context.get("request")
         organization = get_user_organization(request.user) if request else None
-        if organization and organization.organization_type == "hospital":
+        if organization and organization.organization_type == "hospital" and not getattr(request, "assisted_referral_grant", None):
             data.pop("events", None)
             data.pop("responsibility", None)
             data["capabilities"] = {
