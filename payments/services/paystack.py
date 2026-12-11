@@ -3,6 +3,8 @@ from django.conf import settings
 
 
 def _headers():
+    if not settings.PAYSTACK_SECRET_KEY.strip():
+        raise RuntimeError("Paystack is disabled.")
     return {
         "Authorization": f"Bearer {settings.PAYSTACK_SECRET_KEY}",
         "Content-Type": "application/json",

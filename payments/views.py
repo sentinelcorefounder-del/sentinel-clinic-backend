@@ -50,6 +50,9 @@ def initialize_paystack_payment(request):
     if request.method != "POST":
         return JsonResponse({"detail": "Method not allowed"}, status=405)
 
+    if not settings.PAYSTACK_SECRET_KEY.strip():
+        return JsonResponse({"detail": "Paystack is disabled."}, status=503)
+
     try:
         body = _json_body(request)
         email = str(body.get("email") or "").strip()
@@ -149,6 +152,8 @@ def initialize_paystack_payment(request):
 def paystack_webhook(request):
     if request.method != "POST":
         return JsonResponse({"detail": "Method not allowed"}, status=405)
+    if not settings.PAYSTACK_SECRET_KEY.strip():
+        return JsonResponse({"detail": "Paystack is disabled."}, status=503)
     if not _valid_paystack_signature(request):
         return JsonResponse({"detail": "Invalid Paystack signature."}, status=401)
 

@@ -443,6 +443,8 @@ def analyze_with_hybrid_ai(image_upload: ImageUpload):
 def run_ai_analysis(image_upload: ImageUpload):
     provider = getattr(settings, "AI_PROVIDER", "sentinel").lower()
 
+    if provider == "disabled":
+        return None
     if provider == "openai":
         return analyze_with_openai(image_upload)
 
