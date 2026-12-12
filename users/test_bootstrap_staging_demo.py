@@ -76,6 +76,22 @@ class BootstrapStagingDemoTests(TestCase):
         with self.assertRaisesMessage(CommandError, "explicitly named staging database"):
             self.run_command(environment)
 
+    def test_requires_verified_host_for_hosted_rehearsal_database(self):
+        from users.management.commands.bootstrap_staging_demo import Command, REHEARSAL_DATABASE_HOST
+
+        environment = {**self.environment(), "SENTINEL_STAGING_DATABASE_NAME": "sentinel_rehearsal"}
+        with patch.dict(os.environ, environment, clear=True), patch.dict(
+            connection.settings_dict, {"NAME": "sentinel_rehearsal", "HOST": "production.invalid",
+                                       "OPTIONS": {"sslmode": "verify-full"}}
+        ):
+            with self.assertRaisesMessage(CommandError, "explicitly named staging database"):
+                Command()._validate_staging_environment()
+            with patch.dict(connection.settings_dict, {"HOST": REHEARSAL_DATABASE_HOST}):
+                Command()._validate_staging_environment()
+                with patch.dict(connection.settings_dict, {"OPTIONS": {"sslmode": "require"}}):
+                    with self.assertRaisesMessage(CommandError, "explicitly named staging database"):
+                        Command()._validate_staging_environment()
+
     def test_creates_exact_synthetic_accounts_and_is_idempotent(self):
         first_output = self.run_command()
         second_output = self.run_command()

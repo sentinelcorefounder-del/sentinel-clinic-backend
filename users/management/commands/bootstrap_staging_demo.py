@@ -81,6 +81,9 @@ PRODUCTION_HOSTS = {
     "ops.usesentinelhealth.com",
 }
 
+REHEARSAL_DATABASE = "sentinel_rehearsal"
+REHEARSAL_DATABASE_HOST = "dpg-dcdnlr67bikc73evqo8g-a.oregon-postgres.render.com"
+
 
 class Command(BaseCommand):
     help = "Create or update synthetic staging-only organizations and demo users."
@@ -91,9 +94,14 @@ class Command(BaseCommand):
 
         expected_database = os.environ.get("SENTINEL_STAGING_DATABASE_NAME", "").strip()
         actual_database = str(connection.settings_dict.get("NAME") or "").strip()
+        is_rehearsal = (
+            actual_database == REHEARSAL_DATABASE
+            and connection.settings_dict.get("HOST") == REHEARSAL_DATABASE_HOST
+            and connection.settings_dict.get("OPTIONS", {}).get("sslmode") == "verify-full"
+        )
         if (
             not expected_database
-            or "staging" not in expected_database.lower()
+            or ("staging" not in expected_database.lower() and not is_rehearsal)
             or expected_database != actual_database
         ):
             raise CommandError("The connected database is not the explicitly named staging database.")
