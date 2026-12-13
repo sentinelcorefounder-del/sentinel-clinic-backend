@@ -10,7 +10,7 @@ from encounters.models import OcularDiagnosticAssessment, ScreeningEncounter
 from organizations.models import Organization
 from organizations.notification_service import notify_organization
 from organizations.report_branding import resolve_report_branding
-from reports.models import StructuredReport
+from reports.models import EyeHealthScreeningReport, StructuredReport
 from uploads.storage import get_private_clinical_storage
 from users.clinical_authority import normalized_professional_credentials
 
@@ -27,6 +27,10 @@ from .permissions import can_distribute, require_clinical_author, require_curren
 
 OCULAR_OUTCOMES = {"refer_routine", "refer_urgent", "refer_emergency"}
 RETINAL_OUTCOMES = {"urgent_referral", "ophthalmology_required"}
+TARGETED_OPHTHALMOLOGY_ADVICE = {
+    "Seek ophthalmology assessment.",
+    "Seek urgent ophthalmology assessment.",
+}
 URGENCY_RANK = {"routine": 1, "expedited": 2, "urgent": 3, "emergency": 4}
 
 
@@ -53,6 +57,40 @@ def _source_outcome(record, version, field):
     return getattr(record, field)
 
 
+def _targeted_referral_source(encounter, *, lock=False):
+    if not encounter.includes_eye_health_screening or encounter.patient.consent_status != "completed":
+        return None
+    reports = EyeHealthScreeningReport.objects.select_related("finalized_version")
+    if lock:
+        reports = reports.select_for_update(of=("self",))
+    report = reports.filter(
+        encounter=encounter, status=EyeHealthScreeningReport.Status.FINALIZED,
+        finalized_version__isnull=False,
+    ).exclude(review_status=EyeHealthScreeningReport.ReviewStatus.RETURNED_TO_CLINIC).first()
+    if not report:
+        return None
+    version = report.finalized_version
+    snapshot = version.clinical_snapshot
+    outcome = snapshot.get("outcome")
+    if outcome == EyeHealthScreeningReport.Outcome.URGENT_OPHTHALMOLOGY:
+        return version
+    if (
+        outcome == EyeHealthScreeningReport.Outcome.FURTHER_ASSESSMENT
+        and TARGETED_OPHTHALMOLOGY_ADVICE.intersection(snapshot.get("selected_advice") or [])
+    ):
+        return version
+    return None
+
+
+def _bound_targeted_source(referral, draft, *, lock=False):
+    if "targeted" not in referral.clinical_sources:
+        return None
+    targeted = _targeted_referral_source(referral.encounter, lock=lock)
+    if not targeted or targeted.pk != draft.clinical_source_snapshot.get("targeted_version_id"):
+        raise ValidationError("The targeted source changed or is no longer eligible. Review the current clinical report.")
+    return targeted
+
+
 def eligible_sources(encounter):
     ocular, retinal = clinical_records(encounter)
     sources = []
@@ -60,6 +98,8 @@ def eligible_sources(encounter):
         sources.append("ocular")
     if retinal and _source_outcome(retinal, retinal.issued_version, "urgency_outcome") in RETINAL_OUTCOMES:
         sources.append("retinal")
+    if _targeted_referral_source(encounter):
+        sources.append("targeted")
     return sources, ocular, retinal
 
 
@@ -152,8 +192,8 @@ def _validate_sources(encounter, requested):
     if encounter.programme == "combined_assessment" and not requested:
         raise ValidationError("Select the clinical source or sources for this combined assessment.")
     if not requested:
-        requested = available
-    if not requested or any(source not in {"ocular", "retinal"} for source in requested):
+        requested = [source for source in available if source != "targeted"]
+    if not requested or any(source not in {"ocular", "retinal", "targeted"} for source in requested):
         raise ValidationError("Select an eligible professional clinical source.")
     if any(source not in available for source in requested):
         raise ValidationError("A selected clinical source does not support onward referral.")
@@ -191,6 +231,9 @@ def create_referral(*, user, encounter, clinical_sources, route, recipient_organ
     if state["responsible_optometrist"].optometrist_id != user.id:
         raise PermissionDenied("Only the responsible clinical professional may create the clinical draft.")
     sources, ocular, retinal = _validate_sources(encounter, clinical_sources)
+    targeted = _targeted_referral_source(encounter, lock=True) if "targeted" in sources else None
+    if "targeted" in sources and targeted is None:
+        raise ValidationError("The targeted source is no longer eligible.")
     recipient = _recipient(
         encounter=encounter, route=route,
         recipient_organization_id=recipient_organization_id,
@@ -217,6 +260,7 @@ def create_referral(*, user, encounter, clinical_sources, route, recipient_organ
         recipient_organization=recipient,
         recipient_department=(recipient_department or "").strip(),
         responsible_optometrist=user, created_by=user,
+        clinical_source_snapshot={"targeted_version_id": targeted.pk} if targeted else {},
     )
     validate_draft(version)
     referral.current_version = version
@@ -228,7 +272,7 @@ def create_referral(*, user, encounter, clinical_sources, route, recipient_organ
     return referral
 
 
-def _minimum_urgency(referral):
+def _minimum_urgency(referral, targeted=None):
     minimum = "routine"
     ocular = referral.ocular_assessment
     retinal = referral.retinal_report
@@ -238,6 +282,12 @@ def _minimum_urgency(referral):
         if URGENCY_RANK[mapped] > URGENCY_RANK[minimum]:
             minimum = mapped
     if retinal and _source_outcome(retinal, retinal.issued_version, "urgency_outcome") == "urgent_referral" and URGENCY_RANK["urgent"] > URGENCY_RANK[minimum]:
+        minimum = "urgent"
+    if (
+        targeted
+        and targeted.clinical_snapshot.get("outcome") == EyeHealthScreeningReport.Outcome.URGENT_OPHTHALMOLOGY
+        and URGENCY_RANK[minimum] < URGENCY_RANK["urgent"]
+    ):
         minimum = "urgent"
     return minimum
 
@@ -260,7 +310,7 @@ def _referral_visual_acuity(encounter, eye, label):
     return f"{label}: Not recorded"
 
 
-def _snapshots(referral, version, responsibility, *, assisted=None):
+def _snapshots(referral, version, responsibility, *, assisted=None, targeted=None):
     patient = referral.patient
     master = patient.master_patient
     inbound = referral.original_hospital_referral
@@ -286,6 +336,12 @@ def _snapshots(referral, version, responsibility, *, assisted=None):
         "dilation": referral.encounter.dilation_drops_used or referral.encounter.dilation_notes,
         "report_status": retinal.report_status if retinal else "",
     }
+    if targeted:
+        source.update(
+            targeted_version_id=targeted.pk,
+            targeted_outcome=targeted.clinical_snapshot.get("outcome"),
+            targeted_snapshot_sha256=targeted.checksum_sha256,
+        )
     version.author_snapshot = {
         "user_id": responsibility.optometrist_id,
         "name": responsibility.clinician_name,
@@ -340,7 +396,8 @@ def render_draft_preview(*, user, referral, assisted=None):
     )
     if version.responsible_optometrist_id != responsibility.optometrist_id:
         raise ValidationError("The draft author is stale after a responsibility takeover.")
-    _snapshots(referral, version, responsibility, assisted=assisted)
+    targeted = _bound_targeted_source(referral, version)
+    _snapshots(referral, version, responsibility, assisted=assisted, targeted=targeted)
     return render_onward_referral(version, draft=True)
 
 
@@ -361,7 +418,8 @@ def finalize_referral(*, user, referral, assisted=None):
     if version.responsible_optometrist_id != responsibility.optometrist_id:
         raise ValidationError("The draft author is stale after a responsibility takeover.")
     validate_draft(version)
-    minimum = _minimum_urgency(referral)
+    targeted = _bound_targeted_source(referral, version, lock=True)
+    minimum = _minimum_urgency(referral, targeted)
     if URGENCY_RANK[version.urgency] < URGENCY_RANK[minimum]:
         raise ValidationError(f"Urgency cannot be lower than the professional {minimum} outcome.")
     if referral.route != "clinic_download" and not version.recipient_organization_id:
@@ -373,7 +431,7 @@ def finalize_referral(*, user, referral, assisted=None):
             raise ValidationError("Confirm the immediate emergency escalation action before finalization.")
         version.emergency_escalation_by = user
         version.emergency_escalation_at = version.emergency_escalation_at or timezone.now()
-    _snapshots(referral, version, responsibility, assisted=assisted)
+    _snapshots(referral, version, responsibility, assisted=assisted, targeted=targeted)
     version.finalized_by = user
     version.finalized_at = timezone.now()
     version.pdf_generated_at = version.finalized_at
@@ -424,6 +482,10 @@ def source_is_stale(version):
     referral = version.referral
     ocular = referral.ocular_assessment
     retinal = referral.retinal_report
+    if "targeted" in referral.clinical_sources:
+        targeted = _targeted_referral_source(referral.encounter)
+        if not targeted or snapshot.get("targeted_version_id") != targeted.pk:
+            return True
     if ocular:
         bound = snapshot.get("ocular_version_id")
         if bound and bound != ocular.current_version_id:
@@ -450,6 +512,9 @@ def supersede_referral(*, user, referral, reason, assisted=None):
     reason = (reason or "").strip()
     if not previous or previous.status != "finalized" or not reason:
         raise ValidationError("A finalized version and amendment reason are required.")
+    targeted = _targeted_referral_source(referral.encounter, lock=True) if "targeted" in referral.clinical_sources else None
+    if "targeted" in referral.clinical_sources and targeted is None:
+        raise ValidationError("The current targeted source is no longer eligible for an amended referral.")
     new = OnwardReferralVersion.objects.create(
         referral=referral, version_number=previous.version_number + 1,
         urgency=previous.urgency, referral_reason=previous.referral_reason,
@@ -463,6 +528,7 @@ def supersede_referral(*, user, referral, reason, assisted=None):
         recipient_department=previous.recipient_department,
         responsible_optometrist=user, supersedes=previous,
         amendment_reason=reason, created_by=user,
+        clinical_source_snapshot={"targeted_version_id": targeted.pk} if targeted else {},
     )
     referral.current_version = new
     referral.lifecycle = "draft"

@@ -17,7 +17,7 @@ from organizations.models import Organization, OrganizationBranch, PartnerNotifi
 from patients.models import MasterPatient, Patient
 from referrals.models import HospitalReferral
 from reports.clinical_integrity import snapshot_checksum
-from reports.models import StructuredReport, StructuredReportVersion
+from reports.models import EyeHealthScreeningReport, EyeHealthScreeningReportVersion, StructuredReport, StructuredReportVersion
 from users.models import UserBranchAccess, UserOrganization, UserSecurityProfile
 
 from .models import (
@@ -201,6 +201,38 @@ class OnwardReferralTests(TestCase):
         return Organization.objects.create(
             clinic_id=code, name=name, organization_type=kind,
         )
+
+    def test_targeted_referral_requires_signed_indication_and_preserves_version_and_urgency(self):
+        targeted = EyeHealthScreeningReport.objects.create(encounter=self.encounter)
+
+        for number, outcome, advice, qualifies in (
+            (1, "inconclusive_repeat", ["Seek ophthalmology assessment."], False),
+            (2, "further_assessment", [], False),
+            (3, "further_assessment", ["Seek ophthalmology assessment."], True),
+            (4, "urgent_ophthalmology", [], True),
+        ):
+            snapshot = {"outcome": outcome, "selected_advice": advice}
+            version = EyeHealthScreeningReportVersion.objects.create(
+                report=targeted, version_number=number, editor=self.optometrist,
+                clinical_snapshot=snapshot, checksum_sha256=snapshot_checksum(snapshot),
+            )
+            targeted.finalized_version = version
+            targeted.status = EyeHealthScreeningReport.Status.FINALIZED
+            targeted.save(update_fields=["status", "finalized_version"])
+            self.assertEqual("targeted" in eligibility(self.encounter)["eligible_sources"], qualifies)
+
+        referral = self.draft(route="clinic_download", sources=["targeted"], urgency="routine")
+        self.assertEqual(referral.current_version.clinical_source_snapshot["targeted_version_id"], version.pk)
+        with self.assertRaisesMessage(ValidationError, "Urgency cannot be lower"):
+            finalize_referral(user=self.optometrist, referral=referral)
+        referral.current_version.urgency = "urgent"
+        referral.current_version.save(update_fields=["urgency"])
+        finalized = finalize_referral(user=self.optometrist, referral=referral)
+        self.assertEqual(finalized.clinical_source_snapshot["targeted_version_id"], version.pk)
+        self.assertFalse(source_is_stale(finalized))
+        targeted.finalized_version = None
+        targeted.save(update_fields=["finalized_version"])
+        self.assertTrue(source_is_stale(finalized))
 
     @staticmethod
     def user(username, role, organization=None, branch=None):
