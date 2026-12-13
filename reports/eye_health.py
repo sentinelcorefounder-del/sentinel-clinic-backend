@@ -479,11 +479,17 @@ def build_screening_pdf(report, snapshot, audience="patient"):
     patient_reference = patient_identity["reference"] if patient_identity else patient.patient_id
     if patient_identity and patient_identity["age_at_assessment"] is not None:
         patient_name = f"{patient_name} (age at assessment: {patient_identity['age_at_assessment']})"
+    includes_diabetic = report.encounter.includes_diabetic_screening
+    report_title = (
+        "Diabetic Retinal and Glaucoma-Risk Assessment Report"
+        if includes_diabetic
+        else "Retinal and Glaucoma-Risk Assessment Report"
+    )
+    retinal_heading = "Diabetic Retinal Assessment" if includes_diabetic else "Retinal Assessment"
     story = [
         header,
         Paragraph(
-            "Diabetic Retinal and Glaucoma-Risk Assessment Report"
-            + (" — Clinician Report" if audience == "clinician" else ""),
+            report_title + (" — Clinician Report" if audience == "clinician" else ""),
             title,
         ), Spacer(1, 5*mm),
         Table([
@@ -571,7 +577,7 @@ def build_screening_pdf(report, snapshot, audience="patient"):
 
     if audience == "patient":
         story.extend([
-            Paragraph("Diabetic Retinal Assessment", styles["Heading2"]),
+            Paragraph(retinal_heading, styles["Heading2"]),
             Paragraph(_display(" ".join(retinal_parts) or "No separate retinal finding was recorded beyond the assessment summary."), styles["BodyText"]),
             Paragraph("Glaucoma-Risk Assessment", styles["Heading2"]),
             Paragraph(_display(" ".join(glaucoma_parts) or "No separate glaucoma-risk finding was recorded beyond the assessment summary."), styles["BodyText"]),
@@ -582,7 +588,7 @@ def build_screening_pdf(report, snapshot, audience="patient"):
         ])
     else:
         story.extend([
-            Paragraph("Diabetic Retinal Assessment", styles["Heading2"]),
+            Paragraph(retinal_heading, styles["Heading2"]),
             Paragraph(_display(" ".join(retinal_parts) or "No separate retinal finding was recorded beyond the assessment summary."), styles["BodyText"]),
             Paragraph("Glaucoma-Risk Assessment", styles["Heading2"]),
             Paragraph(_display(" ".join(glaucoma_parts) or "No separate glaucoma-risk finding was recorded beyond the assessment summary."), styles["BodyText"]),

@@ -844,7 +844,8 @@ class EyeHealthScreeningWorkflowTests(TestCase):
         self.assertNotEqual(snapshot["generated_suggestion"], "Client text must not be trusted")
         with get_private_clinical_storage().open(report.finalized_version.pdf_object_key, "rb") as source:
             text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(source.read())).pages)
-        self.assertIn("Diabetic Retinal and Glaucoma-Risk Assessment Report", text)
+        self.assertIn("Retinal and Glaucoma-Risk Assessment Report", text)
+        self.assertNotIn("Diabetic Retinal", text)
         self.assertIn(LIMITATION, text.replace("\n", " "))
         self.assertNotIn("No diabetic retinopathy", text)
 
