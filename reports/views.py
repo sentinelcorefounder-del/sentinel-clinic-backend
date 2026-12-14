@@ -1087,8 +1087,7 @@ class StructuredReportPDFView(APIView):
             if report.report_status not in {"draft", "under_review", "returned_to_clinic", "ops_rejected"} and not amendment_draft:
                 return Response({"detail": "Only editable reports can be previewed for signing."}, status=409)
         if not user.is_superuser:
-            user_groups = set(user.groups.values_list("name", flat=True))
-            if "ops_admin" not in user_groups:
+            if not has_internal_ops_authority(user):
                 org = get_user_organization(user)
                 if not org:
                     raise PermissionDenied("You cannot access this report.")

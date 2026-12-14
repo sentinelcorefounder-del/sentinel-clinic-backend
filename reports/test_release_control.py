@@ -307,6 +307,24 @@ class ReleaseControlTestCase(TestCase):
         text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(response.content)).pages)
         self.assertIn("DRAFT", text)
 
+    def test_sentinel_ops_pdf_access_requires_internal_staff_and_preserves_hold(self):
+        report = self.create_report()
+        report.report_status = "issued"
+        report.save(update_fields=["report_status"])
+        internal_ops = self.make_user("sentinel-ops-pdf", "sentinel_ops", None)
+        UserSecurityProfile.objects.create(user=internal_ops, is_internal_sentinel_staff=True)
+        external_ops = self.make_user("external-ops-pdf", "sentinel_ops", self.other_hospital)
+        pdf_url = f"/api/reports/{report.pk}/pdf/"
+
+        self.client.force_authenticate(internal_ops)
+        response = self.client.get(pdf_url, {"report_format": "clinician"})
+        self.assertEqual(response.status_code, 200)
+        text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(response.content)).pages)
+        self.assertIn("DRAFT", text)
+
+        self.client.force_authenticate(external_ops)
+        self.assertEqual(self.client.get(pdf_url).status_code, 403)
+
     def test_historical_draft_is_not_grandfathered(self):
         report = self._legacy_report(
             status="draft", grandfathered=False, report_id="RPT-LEGACY-DRAFT"
