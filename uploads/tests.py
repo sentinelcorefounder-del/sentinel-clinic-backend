@@ -182,7 +182,7 @@ class SplitClinicAssetAccessRegressionTests(TestCase):
 
 class ExternalFundusAIProviderTests(TestCase):
     def setUp(self):
-        clinic = Organization.objects.create(clinic_id="AI-CHECK", name="AI Clinic")
+        clinic = Organization.objects.create(clinic_id="CLN-002", name="AI Clinic")
         self.profile = OrganizationProfile.objects.create(organization=clinic, ai_enabled=False)
         patient = Patient(assigned_clinic=clinic)
         self.upload = ImageUpload(encounter=ScreeningEncounter(patient=patient), patient=patient)
@@ -236,3 +236,20 @@ class ExternalFundusAIProviderTests(TestCase):
         with patch("uploads.ai_services.analyze_with_hybrid_ai") as hybrid:
             self.assertIs(run_ai_analysis(self.upload), hybrid.return_value)
             hybrid.assert_called_once_with(self.upload)
+
+
+    @override_settings(AI_PROVIDER="hybrid", OPENAI_API_KEY="mock-only")
+    def test_enabled_clinic_outside_fundus_allowlist_keeps_native_inference(self):
+        from .ai_services import run_ai_analysis
+
+        clinic = self.profile.organization
+        clinic.clinic_id = "AI-NOT-APPROVED"
+        clinic.save(update_fields=["clinic_id"])
+        self.profile.ai_enabled = True
+        self.profile.save(update_fields=["ai_enabled"])
+        with patch("uploads.ai_services.analyze_with_sentinel_ai") as native, patch(
+            "uploads.ai_services.analyze_with_hybrid_ai"
+        ) as hybrid:
+            self.assertIs(run_ai_analysis(self.upload), native.return_value)
+            native.assert_called_once_with(self.upload)
+            hybrid.assert_not_called()

@@ -8,7 +8,7 @@ from django.conf import settings
 from openai import OpenAI
 from PIL import Image
 
-from organizations.ai_access import allows_external_openai
+from organizations.ai_access import allows_ocular_openai
 
 
 SYSTEM_PROMPT = """
@@ -92,7 +92,7 @@ def run_ocular_ai_review(
     fundus_images,
     deidentified_review_reference,
 ):
-    if not allows_external_openai(encounter.patient.assigned_clinic_id):
+    if not allows_ocular_openai(encounter.patient.assigned_clinic_id):
         raise PermissionError("External AI is not authorised for this clinic.")
     if not settings.OPENAI_API_KEY:
         raise RuntimeError("Sentinel AI Clinical Review is not configured.")

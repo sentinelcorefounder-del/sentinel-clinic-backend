@@ -374,7 +374,7 @@ class OcularDiagnosticWorkflowTests(TestCase):
         )
         self.storage_override.enable()
         self.clinic = Organization.objects.create(
-            clinic_id="CLINIC-OCULAR",
+            clinic_id="CLN-03",
             name="Ocular Test Clinic",
             organization_type="clinic",
         )
@@ -694,12 +694,17 @@ class OcularDiagnosticWorkflowTests(TestCase):
         assessment.save()
         before = (WalletLedgerEntry.objects.count(), WalletReservation.objects.count())
 
-        response = self.client.post(
-            f"/api/encounters/{encounter.id}/ocular-ai-reviews/",
-            {"privacy_confirmed": True}, format="json",
-        )
-
-        self.assertEqual(response.status_code, 403)
+        for clinic_id, ai_enabled in (("CLN-03", False), ("CLN-002", True)):
+            with self.subTest(clinic_id=clinic_id, ai_enabled=ai_enabled):
+                self.clinic.clinic_id = clinic_id
+                self.clinic.save(update_fields=["clinic_id"])
+                self.profile.ai_enabled = ai_enabled
+                self.profile.save(update_fields=["ai_enabled"])
+                response = self.client.post(
+                    f"/api/encounters/{encounter.id}/ocular-ai-reviews/",
+                    {"privacy_confirmed": True}, format="json",
+                )
+                self.assertEqual(response.status_code, 403)
         self.assertFalse(encounter.ocular_ai_reviews.exists())
         self.assertEqual(before, (WalletLedgerEntry.objects.count(), WalletReservation.objects.count()))
         price.assert_not_called()

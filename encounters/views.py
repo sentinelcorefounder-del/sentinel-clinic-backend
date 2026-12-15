@@ -61,7 +61,7 @@ from .models import (
     EncounterWorkingNote,
     ScreeningEncounter,
 )
-from organizations.ai_access import allows_external_openai
+from organizations.ai_access import allows_ocular_openai
 
 from .ocular_ai_service import run_ocular_ai_review
 from .ocular_report_pdf import build_ocular_report_pdf
@@ -1861,7 +1861,7 @@ class OcularAIReviewListCreateView(APIView):
         try:
             with transaction.atomic():
                 clinic = type(clinic).objects.select_for_update().get(pk=clinic.pk)
-                if not allows_external_openai(clinic.pk):
+                if not allows_ocular_openai(clinic.pk):
                     raise PermissionDenied("External AI is not authorised for this clinic.")
                 locked_encounter = ScreeningEncounter.objects.select_for_update().get(
                     pk=encounter.pk
