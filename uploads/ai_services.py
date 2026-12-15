@@ -153,6 +153,10 @@ def image_file_to_data_url(image_upload: ImageUpload):
 
 def call_openai_for_observation(image_upload: ImageUpload, sentinel_context=None):
     from openai import OpenAI
+    from organizations.ai_access import allows_image_openai
+
+    if not allows_image_openai(image_upload):
+        raise PermissionError("External AI is not authorised for this clinic.")
 
     if not settings.OPENAI_API_KEY:
         raise ValueError("OPENAI_API_KEY is not set.")
@@ -445,10 +449,14 @@ def run_ai_analysis(image_upload: ImageUpload):
 
     if provider == "disabled":
         return None
-    if provider == "openai":
-        return analyze_with_openai(image_upload)
+    if provider in {"openai", "hybrid"}:
+        from organizations.ai_access import allows_image_openai
 
-    if provider == "hybrid":
-        return analyze_with_hybrid_ai(image_upload)
+        if settings.OPENAI_API_KEY and allows_image_openai(image_upload):
+            if provider == "hybrid":
+                return analyze_with_hybrid_ai(image_upload)
+            analysis = analyze_with_openai(image_upload)
+            if analysis.ai_status != "failed":
+                return analysis
 
     return analyze_with_sentinel_ai(image_upload)

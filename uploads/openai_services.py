@@ -5,8 +5,7 @@ import mimetypes
 from django.conf import settings
 from openai import OpenAI
 
-
-client = OpenAI(api_key=settings.OPENAI_API_KEY)
+from organizations.ai_access import allows_image_openai
 
 
 def image_file_to_data_url(image_upload):
@@ -23,6 +22,9 @@ def image_file_to_data_url(image_upload):
 
 
 def analyze_image_with_openai(image_upload):
+    if not allows_image_openai(image_upload):
+        raise PermissionError("External AI is not authorised for this clinic.")
+    client = OpenAI(api_key=settings.OPENAI_API_KEY)
     image_data_url = image_file_to_data_url(image_upload)
 
     prompt = """

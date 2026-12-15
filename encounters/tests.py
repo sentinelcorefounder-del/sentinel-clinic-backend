@@ -677,6 +677,34 @@ class OcularDiagnosticWorkflowTests(TestCase):
         self.wallet.refresh_from_db()
         self.assertEqual(self.wallet.available_balance, Decimal("10000.00"))
 
+    @patch("encounters.views.ocular_ai_price_for")
+    @patch("encounters.views.run_ocular_ai_review")
+    def test_unauthorised_ocular_ai_creates_no_review_or_financial_entries(self, run, price):
+        from finance.models import WalletReservation
+
+        self.profile.ai_enabled = False
+        self.profile.save(update_fields=["ai_enabled"])
+        encounter = self.create_ocular_encounter()
+        self.upload_visual_field(encounter)
+        assessment = encounter.ocular_assessment
+        assessment.impression = "Glaucoma suspect"
+        assessment.management_plan = "Refer"
+        assessment.completed_at = timezone.now()
+        assessment.completed_by = self.user
+        assessment.save()
+        before = (WalletLedgerEntry.objects.count(), WalletReservation.objects.count())
+
+        response = self.client.post(
+            f"/api/encounters/{encounter.id}/ocular-ai-reviews/",
+            {"privacy_confirmed": True}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(encounter.ocular_ai_reviews.exists())
+        self.assertEqual(before, (WalletLedgerEntry.objects.count(), WalletReservation.objects.count()))
+        price.assert_not_called()
+        run.assert_not_called()
+
     @patch("encounters.views.run_ocular_ai_review")
     def test_completed_assessment_can_request_structured_ai_review(self, run):
         encounter = self.create_ocular_encounter()

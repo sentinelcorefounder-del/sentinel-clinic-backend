@@ -12,7 +12,7 @@ from django.urls import reverse
 from rest_framework.test import APIClient
 
 from encounters.models import ScreeningEncounter
-from organizations.models import Organization, OrganizationBranch
+from organizations.models import Organization, OrganizationBranch, OrganizationProfile
 from patients.models import Patient
 from users.models import UserBranchAccess, UserOrganization
 
@@ -178,3 +178,61 @@ class SplitClinicAssetAccessRegressionTests(TestCase):
         UserOrganization.objects.create(user=user, organization=clinic)
         UserBranchAccess.objects.create(user=user, branch=branch, has_all_branch_access=True)
         self.assertTrue(can_access_clinical_asset(user, encounter=encounter, organization=treasury, branch=branch))
+
+
+class ExternalFundusAIProviderTests(TestCase):
+    def setUp(self):
+        clinic = Organization.objects.create(clinic_id="AI-CHECK", name="AI Clinic")
+        self.profile = OrganizationProfile.objects.create(organization=clinic, ai_enabled=False)
+        patient = Patient(assigned_clinic=clinic)
+        self.upload = ImageUpload(encounter=ScreeningEncounter(patient=patient), patient=patient)
+
+    @override_settings(OPENAI_API_KEY="mock-only")
+    def test_unapproved_and_missing_profiles_keep_native_inference(self):
+        from .ai_services import run_ai_analysis
+
+        with patch("uploads.ai_services.analyze_with_sentinel_ai") as native, patch(
+            "uploads.ai_services.call_openai_for_observation"
+        ) as external:
+            for provider in ("sentinel", "openai", "hybrid"):
+                with self.subTest(provider=provider), self.settings(AI_PROVIDER=provider):
+                    self.assertIs(run_ai_analysis(self.upload), native.return_value)
+            self.profile.delete()
+            with self.settings(AI_PROVIDER="openai"):
+                self.assertIs(run_ai_analysis(self.upload), native.return_value)
+            self.assertEqual(native.call_count, 4)
+            external.assert_not_called()
+
+    @override_settings(AI_PROVIDER="openai", OPENAI_API_KEY="mock-only")
+    def test_authorised_openai_and_native_fallback_on_provider_failure(self):
+        from .ai_services import run_ai_analysis
+
+        self.profile.ai_enabled = True
+        self.profile.save(update_fields=["ai_enabled"])
+        with patch("uploads.ai_services.analyze_with_openai") as external, patch(
+            "uploads.ai_services.analyze_with_sentinel_ai"
+        ) as native:
+            external.return_value.ai_status = "completed"
+            self.assertIs(run_ai_analysis(self.upload), external.return_value)
+            external.assert_called_once_with(self.upload)
+            native.assert_not_called()
+
+            external.return_value.ai_status = "failed"
+            self.assertIs(run_ai_analysis(self.upload), native.return_value)
+            with self.settings(OPENAI_API_KEY=""):
+                self.assertIs(run_ai_analysis(self.upload), native.return_value)
+            self.assertEqual(external.call_count, 2)
+
+    @override_settings(AI_PROVIDER="hybrid", OPENAI_API_KEY="mock-only")
+    def test_authorised_hybrid_is_routed_and_external_boundary_fails_closed(self):
+        from .ai_services import call_openai_for_observation, run_ai_analysis
+
+        with patch("openai.OpenAI") as provider:
+            with self.assertRaises(PermissionError):
+                call_openai_for_observation(self.upload)
+            provider.assert_not_called()
+        self.profile.ai_enabled = True
+        self.profile.save(update_fields=["ai_enabled"])
+        with patch("uploads.ai_services.analyze_with_hybrid_ai") as hybrid:
+            self.assertIs(run_ai_analysis(self.upload), hybrid.return_value)
+            hybrid.assert_called_once_with(self.upload)
