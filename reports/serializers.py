@@ -164,6 +164,12 @@ class StructuredReportSerializer(serializers.ModelSerializer):
     status_events = ReportStatusEventSerializer(many=True, read_only=True)
     versions = StructuredReportVersionSerializer(many=True, read_only=True)
     clinical_responsibility = serializers.SerializerMethodField()
+    # Reports also preserve the exact encounter VA when it is outside the legacy choices.
+    left_unaided_va = serializers.CharField(max_length=20, required=False, allow_blank=True, trim_whitespace=False)
+    left_corrected_va = serializers.CharField(max_length=20, required=False, allow_blank=True, trim_whitespace=False)
+    right_unaided_va = serializers.CharField(max_length=20, required=False, allow_blank=True, trim_whitespace=False)
+    right_corrected_va = serializers.CharField(max_length=20, required=False, allow_blank=True, trim_whitespace=False)
+
 
     def validate_structured_findings(self, value):
         try:
@@ -332,6 +338,22 @@ class StructuredReportSerializer(serializers.ModelSerializer):
         attrs.pop("expected_version", None)
         encounter = attrs.get("encounter") or getattr(self.instance, "encounter", None)
         patient = attrs.get("patient") or getattr(self.instance, "patient", None)
+
+        allowed_va = {choice for choice, _ in StructuredReport.VA_CHOICES}
+        for field, recorded_field in (
+            ("left_unaided_va", "left_unaided_va"),
+            ("right_unaided_va", "right_unaided_va"),
+            ("left_corrected_va", "left_corrected_pinhole_va"),
+            ("right_corrected_va", "right_corrected_pinhole_va"),
+        ):
+            if field not in attrs:
+                continue
+            value = attrs[field]
+            if value not in allowed_va and value not in (
+                getattr(encounter, recorded_field, None), getattr(self.instance, field, None),
+            ):
+                raise serializers.ValidationError({field: "Select a standard value or preserve the recorded measurement."})
+
 
         if encounter and patient and encounter.patient_id != patient.id:
             raise serializers.ValidationError(

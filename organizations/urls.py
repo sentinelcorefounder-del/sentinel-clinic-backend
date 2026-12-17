@@ -14,7 +14,7 @@ from .views import (
     OrganizationLogoContentView,
 )
 from .staff import OrganizationStaffListCreateView, OrganizationStaffDetailView
-from .assisted_access import AssistedClinicWorkspaceView, ClinicAssistanceGrantView
+from .assisted_access import AssistedClinicWorkspaceView, AssistedEvidenceContentView, ClinicAssistanceGrantView
 from reports.views import (
     AssistedTargetedPDFView, EyeHealthScreeningFinalizeView, EyeHealthScreeningPreviewView,
     EyeHealthScreeningReportView, StructuredReportDetailView, StructuredReportListCreateView,
@@ -28,6 +28,7 @@ urlpatterns = [
     path("assisted-workspace/", AssistedClinicWorkspaceView.as_view(), name="assisted-clinic-workspaces"),
     path("assisted-workspace/<int:pk>/", AssistedClinicWorkspaceView.as_view(), name="assisted-clinic-workspace"),
     path("assisted-workspace/<int:pk>/encounters/<int:encounter_id>/", AssistedClinicWorkspaceView.as_view(), name="assisted-encounter"),
+    path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/evidence/<str:kind>/<int:asset_id>/", AssistedEvidenceContentView.as_view(), name="assisted-evidence"),
     path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/patient-access/", SecurePatientAccessView.as_view(), name="assisted-patient-access"),
     path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/targeted/", EyeHealthScreeningReportView.as_view(), name="assisted-targeted-report"),
     path("assisted-workspace/<int:grant_id>/encounters/<int:encounter_id>/targeted/<int:pk>/preview/", EyeHealthScreeningPreviewView.as_view(), name="assisted-targeted-preview"),

@@ -578,6 +578,9 @@ class ReleaseControlTestCase(TestCase):
         from django.utils import timezone
 
         clinician = self.make_user("assisted-diabetic", "sentinel_ops", None)
+        self.encounter.right_unaided_va = "6/12 N8"
+        self.encounter.left_corrected_pinhole_va = "6/9 N6"
+        self.encounter.save(update_fields=["right_unaided_va", "left_corrected_pinhole_va"])
         clinician.groups.add(Group.objects.get(name="optometrist"))
         UserSecurityProfile.objects.create(user=clinician, is_internal_sentinel_staff=True)
         ClinicalProfessionalProfile.objects.create(
@@ -602,9 +605,16 @@ class ReleaseControlTestCase(TestCase):
         created = assistant.post(path, {
             "encounter": self.encounter.pk, "patient": self.patient.pk, "review_date": date.today().isoformat(),
             "ungradable": True, "urgency_outcome": "image_retake", "clinician_name": "Untrusted value",
+            "right_unaided_va": "6/12 N8", "left_corrected_va": "6/9 N6",
         }, format="json")
         self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(created.data["right_unaided_va"], "6/12 N8")
+        self.assertEqual(created.data["left_corrected_va"], "6/9 N6")
         report_id = created.data["id"]
+        wrong_eye = assistant.patch(f"{path}{report_id}/", {
+            "expected_version": created.data["lock_version"], "left_unaided_va": "6/12 N8",
+        }, format="json")
+        self.assertEqual(wrong_eye.status_code, 400)
         saved = assistant.patch(f"{path}{report_id}/", {
             "expected_version": created.data["lock_version"], "recommendation": "Synthetic follow-up",
         }, format="json")

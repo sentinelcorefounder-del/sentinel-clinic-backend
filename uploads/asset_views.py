@@ -36,14 +36,18 @@ class ImageUploadContentView(APIView):
             organization=organization, branch=branch,
         ):
             raise PermissionDenied("You do not have access to this image.")
-        name = upload.private_object_key or upload.image_file.name
-        content_type = (
-            "image/png" if (upload.source_format == "PNG" or name.lower().endswith(".png"))
-            else "image/jpeg"
-        )
-        response = FileResponse(open_image_upload(upload), content_type=content_type)
-        response["Cache-Control"] = "private, no-store, max-age=0"
-        response["Pragma"] = "no-cache"
-        response["X-Content-Type-Options"] = "nosniff"
-        response["Content-Disposition"] = "inline"
-        return response
+        return image_content_response(upload)
+
+
+def image_content_response(upload):
+    name = upload.private_object_key or upload.image_file.name
+    content_type = (
+        "image/png" if (upload.source_format == "PNG" or name.lower().endswith(".png"))
+        else "image/jpeg"
+    )
+    response = FileResponse(open_image_upload(upload), content_type=content_type)
+    response["Cache-Control"] = "private, no-store, max-age=0"
+    response["Pragma"] = "no-cache"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Content-Disposition"] = "inline"
+    return response

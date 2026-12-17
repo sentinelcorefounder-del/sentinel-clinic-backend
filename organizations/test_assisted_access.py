@@ -1,4 +1,5 @@
 from datetime import date, timedelta
+from io import BytesIO
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -7,10 +8,11 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from consents.models import ConsentRecord
-from encounters.models import ScreeningEncounter
+from encounters.models import OcularInvestigation, ScreeningEncounter
 from ops.models import OpsAuditLog
 from patients.models import Patient
 from reports.models import PatientReportAccess
+from uploads.models import AIAnalysis, ImageUpload
 from users.models import UserBranchAccess, UserOrganization, UserSecurityProfile
 from .models import AssistedClinicGrant, Organization, OrganizationBranch
 
@@ -97,6 +99,57 @@ class AssistedClinicGrantTests(APITestCase):
         self.assertEqual(self.client.get(detail_url).status_code, 404)
         self.assertEqual(OpsAuditLog.objects.filter(action="assisted_clinic_revoked", actor=self.admin).count(), 1)
         self.assertEqual(OpsAuditLog.objects.filter(action="assisted_clinic_encounter_viewed", actor=self.ops).count(), 1)
+
+    def test_protected_evidence_requires_the_active_grant_and_matching_encounter(self):
+        encounter = self.encounter("ASSIST-EVIDENCE", self.branch)
+        elsewhere = self.encounter("ASSIST-OUTSIDE", self.other_branch)
+        grant = AssistedClinicGrant.objects.create(
+            branch=self.branch, grantee=self.ops, granted_by=self.admin,
+            purpose="Synthetic evidence review", expires_at=timezone.now() + timedelta(hours=1),
+        )
+        image = ImageUpload.objects.create(
+            encounter=encounter, patient=self.patient, eye_laterality="right", image_type="fundus",
+            image_file="synthetic.png", asset_branch=self.branch, asset_organization=self.clinic,
+        )
+        outside = ImageUpload.objects.create(
+            encounter=elsewhere, patient=self.patient, eye_laterality="left", image_type="fundus",
+            image_file="outside.png", asset_branch=self.other_branch, asset_organization=self.clinic,
+        )
+        other_clinic = Organization.objects.create(clinic_id="OTHER-ASSIST", name="Other Clinic", organization_type="clinic")
+        foreign_asset = ImageUpload.objects.create(
+            encounter=encounter, patient=self.patient, eye_laterality="left", image_type="fundus",
+            image_file="foreign.png", asset_organization=other_clinic,
+        )
+        field = OcularInvestigation.objects.create(
+            encounter=encounter, investigation_type="visual_field", laterality="left", file="synthetic.pdf",
+            asset_branch=self.branch, asset_organization=self.clinic,
+        )
+        AIAnalysis.objects.create(image_upload=image, encounter=encounter, patient=self.patient, provider="sentinel")
+        path = f"{self.workspace_path}{grant.pk}/encounters/{encounter.pk}/"
+        image_path = f"{path}evidence/fundus/{image.pk}/"
+        self.assertIn(self.client.get(image_path).status_code, (401, 403))
+        self.client.force_authenticate(self.alternate)
+        self.assertEqual(self.client.get(image_path).status_code, 404)
+        self.client.force_authenticate(self.ops)
+        self.assertEqual(self.client.get(f"{path}evidence/fundus/{outside.pk}/").status_code, 404)
+        self.assertEqual(self.client.get(f"{path}evidence/fundus/{foreign_asset.pk}/").status_code, 404)
+        with patch("uploads.asset_views.open_image_upload", return_value=BytesIO(b"synthetic png")), patch(
+            "encounters.clinical_assets.open_ocular_investigation", return_value=BytesIO(b"synthetic pdf"),
+        ):
+            photo = self.client.get(image_path)
+            pdf = self.client.get(f"{path}evidence/investigations/{field.pk}/")
+            self.assertEqual(b"".join(photo.streaming_content), b"synthetic png")
+            self.assertEqual(photo["Content-Type"], "image/png")
+            self.assertIn("no-store", photo["Cache-Control"])
+            self.assertEqual(b"".join(pdf.streaming_content), b"synthetic pdf")
+            self.assertEqual(pdf["Content-Type"], "application/pdf")
+        workspace = self.client.get(path).data["encounter"]
+        self.assertEqual(workspace["uploads"][0]["ai_analysis"]["provider"], "sentinel")
+        AIAnalysis.objects.filter(image_upload=image).update(provider="openai")
+        self.assertNotIn("ai_analysis", self.client.get(path).data["encounter"]["uploads"][0])
+        self.assertEqual(OpsAuditLog.objects.filter(action="assisted_clinic_evidence_viewed", actor=self.ops).count(), 2)
+        AssistedClinicGrant.objects.filter(pk=grant.pk).update(revoked_at=timezone.now())
+        self.assertEqual(self.client.get(image_path).status_code, 404)
 
     def test_secure_delivery_requires_separate_active_grant_and_records_the_actor(self):
         from django.test import override_settings

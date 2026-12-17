@@ -195,6 +195,53 @@ def require_assisted_evidence(report, grant, updates=None):
             raise PermissionDenied("Selected evidence is outside this assisted branch scope.")
 
 
+class AssistedEvidenceContentView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
+    def get(self, request, grant_id, encounter_id, kind, asset_id):
+        from encounters.views import investigation_content_response
+        from uploads.asset_views import image_content_response
+
+        grant, encounter, _ = require_assisted_reporting(request.user, grant_id, encounter_id, action="read")
+        images, investigations = assisted_evidence(encounter, grant)
+        if kind == "fundus":
+            response = image_content_response(get_object_or_404(images, pk=asset_id))
+        elif kind == "investigations":
+            response = investigation_content_response(get_object_or_404(investigations, pk=asset_id))
+        else:
+            from django.http import Http404
+            raise Http404
+        audit_assisted_access(grant, request.user, "evidence_viewed", encounter_id=encounter.pk,
+                              evidence_kind=kind, evidence_id=asset_id)
+        return response
+
+
+def recorded_fundus_findings(images, encounter):
+    from organizations.ai_access import allows_image_openai
+    from uploads.models import AIAnalysis
+
+    entries = []
+    for image in images.select_related("ai_analysis"):
+        try:
+            analysis = image.ai_analysis
+        except AIAnalysis.DoesNotExist:
+            analysis = None
+        row = {"id": image.pk, "eye_laterality": image.eye_laterality, "image_type": image.image_type}
+        if analysis and analysis.encounter_id == encounter.pk and analysis.patient_id == encounter.patient_id and (
+            analysis.provider == "sentinel"
+            or analysis.provider in {"openai", "hybrid"} and allows_image_openai(image)
+        ):
+            row["ai_analysis"] = {
+                "provider": analysis.provider, "status": analysis.ai_status,
+                "prediction": analysis.prediction, "severity": analysis.severity_label,
+                "quality": analysis.image_quality, "message": analysis.message,
+                "disclaimer": analysis.disclaimer,
+            }
+        entries.append(row)
+    return entries
+
+
 class AssistedClinicWorkspaceView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -242,11 +289,22 @@ class AssistedClinicWorkspaceView(APIView):
             if encounter.includes_eye_health_screening or encounter.includes_ocular_diagnostics or encounter.includes_diabetic_screening:
                 images, investigations = assisted_evidence(encounter, grant)
                 data["encounter"].update(
-                    uploads=list(images.values("id", "eye_laterality", "image_type")),
+                    uploads=recorded_fundus_findings(images, encounter),
                     investigations=list(investigations.values(
                         "id", "investigation_type", "laterality", "test_type", "original_filename",
                     )),
                 )
+            if encounter.includes_ocular_diagnostics:
+                from encounters.views import latest_valid_consent
+                from organizations.ai_access import allows_ocular_openai
+
+                if allows_ocular_openai(grant.branch.organization_id) and latest_valid_consent(encounter, "ai_clinical_review"):
+                    data["encounter"]["ocular_ai_findings"] = list(
+                        encounter.ocular_ai_reviews.filter(status="completed")
+                        .order_by("-completed_at").values(
+                            "supporting_findings", "suggested_urgency", "limitations", "completed_at",
+                        )[:5]
+                    )
             if grant.can_deliver_reports and exact_clinical_authority(request.user):
                 from reports.distribution import financial_clean_pdf_ready
                 from reports.patient_redistribution import issued_patient_report_versions

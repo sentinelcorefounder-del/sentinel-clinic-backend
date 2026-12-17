@@ -1720,7 +1720,6 @@ class OcularInvestigationContentView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, pk):
-        from encounters.clinical_assets import open_ocular_investigation
         from uploads.access import can_access_clinical_asset
 
         investigation = get_object_or_404(
@@ -1744,21 +1743,27 @@ class OcularInvestigationContentView(APIView):
             organization=organization, branch=branch,
         ):
             raise PermissionDenied("You do not have access to this investigation.")
-        name = investigation.private_object_key or investigation.file.name
-        content_type = (
-            "application/pdf" if name.lower().endswith(".pdf")
-            else "image/png" if name.lower().endswith(".png")
-            else "image/jpeg"
-        )
-        response = FileResponse(
-            open_ocular_investigation(investigation),
-            content_type=content_type,
-        )
-        response["Cache-Control"] = "private, no-store, max-age=0"
-        response["Pragma"] = "no-cache"
-        response["X-Content-Type-Options"] = "nosniff"
-        response["Content-Disposition"] = "inline"
-        return response
+        return investigation_content_response(investigation)
+
+
+def investigation_content_response(investigation):
+    from encounters.clinical_assets import open_ocular_investigation
+
+    name = investigation.private_object_key or investigation.file.name
+    content_type = (
+        "application/pdf" if name.lower().endswith(".pdf")
+        else "image/png" if name.lower().endswith(".png")
+        else "image/jpeg"
+    )
+    response = FileResponse(
+        open_ocular_investigation(investigation),
+        content_type=content_type,
+    )
+    response["Cache-Control"] = "private, no-store, max-age=0"
+    response["Pragma"] = "no-cache"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Content-Disposition"] = "inline"
+    return response
 
 
 class OcularAIReviewListCreateView(APIView):
